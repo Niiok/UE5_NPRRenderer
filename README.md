@@ -1,6 +1,8 @@
 # NPR Renderer Plugin
 
 **A Non-Photorealistic Rendering plugin for Unreal Engine**
+    
+![sample](Docs/sample.png)
 
 ## Overview
 
