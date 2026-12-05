@@ -9,6 +9,17 @@
 #define NPR_PARAM_MAX       ((1u << NPR_PARAM_BITS) - 1u)    // 15
 #define NPR_PARAM_MASK      NPR_PARAM_MAX                    // 0xF
 
+// NPR opt-in: only pixels written with this shading model get NPR lighting / shadow tint / toon ambient.
+// Other lit shading models fall back to the engine's PBR BxDF, so their M/S/R are not decoded.
+// Preintegrated Skin: legacy & rarely used, same CustomData layout as Subsurface (rgb = shadow color),
+// and no screen-space SSS pass.
+#define NPR_SHADING_MODEL_ID    3u    // SHADINGMODELID_PREINTEGRATED_SKIN
+
+bool IsNPRShadingModel(uint ShadingModelID)
+{
+    return ShadingModelID == NPR_SHADING_MODEL_ID;
+}
+
 // Encode: float 0~1 → 4bit quantization → combine → float 0~1
 float EncodeNPR(float PBR, float NPR)
 {

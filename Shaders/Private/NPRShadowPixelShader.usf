@@ -10,6 +10,7 @@
 
 #include "/Engine/Private/Common.ush"
 #include "/Engine/Private/DeferredShadingCommon.ush"
+#include "/Plugin/NPRRenderer/Public/NPREncoding.ush"
 
 Texture2D ShadowMaskTexture;
 SamplerState ShadowMaskSampler;
@@ -29,12 +30,19 @@ void MainPS(
 	// Shadow mask (0 = fully in shadow, 1 = fully lit)
 	float ShadowMask = ShadowMaskTexture.Load(PixelCoord).r;
 
-	// Early out if fully lit (saves the GBufferD load)
+	// Early out if fully lit (saves the GBuffer loads)
 	BRANCH
 	if (ShadowMask < 1.0)
 	{
-		// GBufferD.rgb = NPR shadow color
-		float3 ShadowColor = SceneTexturesStruct.GBufferDTexture.Load(PixelCoord).rgb;
-		OutColor.rgb = ShadowColor * (1.0 - ShadowMask);
+		// NPR opt-in: only NPR shading model pixels carry a shadow color in GBufferD.rgb.
+		// (Non-NPR pixels can stay at ShadowMask 0 when no light reaches them.)
+		const uint ShadingModelID = DecodeShadingModelId(SceneTexturesStruct.GBufferBTexture.Load(PixelCoord).a);
+		BRANCH
+		if (IsNPRShadingModel(ShadingModelID))
+		{
+			// GBufferD.rgb = NPR shadow color
+			float3 ShadowColor = SceneTexturesStruct.GBufferDTexture.Load(PixelCoord).rgb;
+			OutColor.rgb = ShadowColor * (1.0 - ShadowMask);
+		}
 	}
 }

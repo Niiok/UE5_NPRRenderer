@@ -145,8 +145,8 @@ float4 GetLightAttenuationFromShadow(in FInputParams InputParams, float SceneDep
 
 //=============================================================================
 // NPR Lighting Accumulation
-// Copy of engine's AccumulateDynamicLighting (DeferredLightingCommon.ush)
-// ONLY changes:
+// Non-NPR shading models call the engine's AccumulateDynamicLighting (DeferredLightingCommon.ush) directly.
+// NPR shading model: copy of that function, ONLY changes:
 //   1. IntegrateBxDF → NPRIntegrateBxDF
 //   2. MaskedLightColor * Shadow.SurfaceShadow → MaskedLightColor (shadow handled in BxDF)
 //   3. No Transmission accumulation (NPR BxDF doesn't compute Transmission)
@@ -158,6 +158,18 @@ FLightAccumulator NPRAccumulateDynamicLighting(
     FDeferredLightData LightData, half4 LightAttenuation, float Dither, uint2 SVPos,
     inout float SurfaceShadow)
 {
+    // >>> NPR CHANGE: non-NPR shading models use the engine PBR path unchanged <<<
+    // SurfaceShadow = 1: no NPR shadow tint for PBR pixels (the shadow pass also skips them).
+    BRANCH
+    if (!IsNPRShadingModel(GBuffer.ShadingModelID))
+    {
+        FLightAccumulator EngineLightAccumulator = AccumulateDynamicLighting(
+            TranslatedWorldPosition, CameraVector, GBuffer, AmbientOcclusion,
+            LightData, LightAttenuation, Dither, SVPos, SurfaceShadow);
+        SurfaceShadow = 1.0f;
+        return EngineLightAccumulator;
+    }
+
     FLightAccumulator LightAccumulator = (FLightAccumulator)0;
 
     half3 V = -CameraVector;
@@ -202,13 +214,13 @@ FLightAccumulator NPRAccumulateDynamicLighting(
 
         LightAccumulator.EstimatedCost += 0.3f;  // add the cost of getting the shadow terms
 
+        const bool bNeedsSeparateSubsurfaceLightAccumulation = UseSubsurfaceProfile(GBuffer.ShadingModelID);
+
         // >>> NPR CHANGE: Engine early-out removed <<<
         // Engine: BRANCH if (Shadow.SurfaceShadow + Shadow.TransmissionShadow > 0)
         // NPR must always execute BxDF because shadow color is applied inside NPRLitBxDF.
         // Skipping when shadow=0 would produce pure black instead of the intended shadow color.
         {
-            const bool bNeedsSeparateSubsurfaceLightAccumulation = UseSubsurfaceProfile(GBuffer.ShadingModelID);
-
             // >>> NPR CHANGE: IntegrateBxDF → NPRIntegrateBxDF <<<
             FDirectLighting Lighting;
 

@@ -12,6 +12,7 @@
 #include "/Engine/Private/LargeWorldCoordinates.ush"
 #include "/Engine/Private/DeferredShadingCommon.ush"
 #include "/Engine/Private/BRDF.ush"
+#include "/Engine/Private/ShadingEnergyConservation.ush"
 // Engine HZB screen-space ray-cast (self-includes Common.ush; defines its own macros). Reused
 // wholesale for the SSR march — RayCast() returns the on-screen hit UV in buffer-UV space.
 #include "/Engine/Private/SSRT/SSRTRayCast.ush"
@@ -111,6 +112,47 @@ float3 NPRSkyDiffuse(FGBufferData GBuffer, float3 skyIrradiance, float AmbientOc
 }
 
 //=============================================================================
+// PBR Sky Diffuse for non-NPR shading models - mirrors engine SkyLightingDiffuseShared.ush:SkyLightDiffuse
+// with the default settings (no DFAO sky shadowing, OcclusionCombineMode = min, no occlusion tint),
+// using our bound sky SH / tint instead of View.SkyIrradianceEnvironmentMap / View.SkyLightColor.
+// Hair env lighting and clear coat bottom normal are not replicated (evaluated as plain diffuse).
+//=============================================================================
+
+float3 NPRSkyDiffusePBR(FGBufferData GBuffer, float NoV, float AmbientOcclusion)
+{
+    const float3 N = GBuffer.WorldNormal;
+    const float SkyVisibility = min(GBuffer.GBufferAO, AmbientOcclusion);
+
+    const FBxDFEnergyTerms EnergyTerms = ComputeGGXSpecEnergyTerms(GBuffer.Roughness, NoV, GBuffer.SpecularColor);
+    const float3 DiffuseWeight = ComputeEnergyPreservation(EnergyTerms);
+
+    float3 DiffuseColor = GBuffer.DiffuseColor;
+    float3 Lighting = 0;
+
+    BRANCH
+    if (GBuffer.ShadingModelID == SHADINGMODELID_TWOSIDED_FOLIAGE)
+    {
+        float3 SubsurfaceLookup = NPRGetSkySHDiffuse(-N) * NPRSkyColor;
+        Lighting += SkyVisibility * SubsurfaceLookup * ExtractSubsurfaceColor(GBuffer);
+    }
+
+    if (GBuffer.ShadingModelID == SHADINGMODELID_SUBSURFACE)
+    {
+        // Add subsurface energy to diffuse (engine also does this for Preintegrated Skin, which is NPR here)
+        DiffuseColor += ExtractSubsurfaceColor(GBuffer);
+    }
+
+    if (GBuffer.ShadingModelID == SHADINGMODELID_CLOTH)
+    {
+        DiffuseColor += ExtractSubsurfaceColor(GBuffer) * GBuffer.CustomData.a;
+    }
+
+    float3 DiffuseLookup = NPRGetSkySHDiffuse(N) * NPRSkyColor;
+    Lighting += SkyVisibility * DiffuseLookup * DiffuseColor * DiffuseWeight;
+    return Lighting;
+}
+
+//=============================================================================
 // Main Pixel Shader (fullscreen, additive to SceneColor)
 // Input layout matches the directional/fullscreen FNPRDeferredLightVS (same as NPRShadow).
 //=============================================================================
@@ -142,8 +184,19 @@ void MainPS(
         //=====================================================================
         // Diffuse ambient (NPR toon-styled, reuses NPRBxDF params)
         //=====================================================================
-        float3 SkyIrradiance = NPRGetSkySHDiffuse(N) * NPRSkyColor;
-        float3 Diffuse = NPRSkyDiffuse(GBuffer, SkyIrradiance, ScreenSpaceData.AmbientOcclusion);
+        // Per shading model: NPR pixels get the toon ambient (no subsurface color added, CustomData.rgb is
+        // the NPR shadow color); other models get the engine-equivalent PBR sky diffuse.
+        float3 Diffuse;
+        BRANCH
+        if (IsNPRShadingModel(GBuffer.ShadingModelID))
+        {
+            float3 SkyIrradiance = NPRGetSkySHDiffuse(N) * NPRSkyColor;
+            Diffuse = NPRSkyDiffuse(GBuffer, SkyIrradiance, ScreenSpaceData.AmbientOcclusion);
+        }
+        else
+        {
+            Diffuse = NPRSkyDiffusePBR(GBuffer, NoV, ScreenSpaceData.AmbientOcclusion);
+        }
 
         //=====================================================================
         // Specular reflection (metallic). Layered like the engine/mobile reflection stack:
