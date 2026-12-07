@@ -175,8 +175,8 @@ void FNPRSceneViewExtension::PostRenderBasePassDeferred_RenderThread(
 	
 	RDG_EVENT_SCOPE(GraphBuilder, "NPR_Lighting");
 
-	// Shadow mask: light passes write it (max blend, any light brightens), the NPR shadow pass reads it
-	// to apply the shadow color from GBuffer.CustomData.rgb. Cleared to 0: fully in shadow, no light yet.
+	// Shadow mask: light passes write how lit each pixel is (max blend), RenderNPRSkyLight gives the NPR sky ambient
+	// the shadow tint and no reflection where it has no light. Cleared to 0: fully in shadow, no light yet.
 	FRDGTextureRef ShadowMaskTexture = GraphBuilder.CreateTexture(
 		NPRLightRendering::GetShadowMaskDesc(MinimalSceneTextures.Color.Target->Desc.Extent), TEXT("NPRShadowMask"));
 	AddClearRenderTargetPass(GraphBuilder, ShadowMaskTexture, FLinearColor::Black);
@@ -223,15 +223,8 @@ void FNPRSceneViewExtension::PostRenderBasePassDeferred_RenderThread(
 			ShadowMaskTexture);
 	}
 	
-	// NPR shadow: applies the shadow color from GBuffer.CustomData.rgb using the accumulated ShadowMask.
-	NPRLightRendering::RenderNPRShadow(
-		GraphBuilder,
-		View,
-		MinimalSceneTextures,
-		ShadowMaskTexture);
-
-	// NPR sky light + reflection. Runs last so SSR reflects the fully NPR-lit SceneColor. Sky terms are
-	// gated by the show flags: SkyLighting -> sky cubemap, GlobalIllumination -> sky SH diffuse ambient.
+	// NPR sky light + reflection. Runs last so SSR reflects the fully NPR-lit SceneColor. Sky terms are gated by the
+	// show flags: SkyLighting -> sky cubemap, GlobalIllumination -> sky SH diffuse ambient.
 	const bool bSkyLightingEnabled = View.Family->EngineShowFlags.SkyLighting;
 	const bool bDiffuseAmbientEnabled = View.Family->EngineShowFlags.GlobalIllumination;
 	NPRLightRendering::RenderNPRSkyLight(
@@ -240,5 +233,6 @@ void FNPRSceneViewExtension::PostRenderBasePassDeferred_RenderThread(
 		View,
 		MinimalSceneTextures,
 		bSkyLightingEnabled,
-		bDiffuseAmbientEnabled);
+		bDiffuseAmbientEnabled,
+		ShadowMaskTexture);
 }

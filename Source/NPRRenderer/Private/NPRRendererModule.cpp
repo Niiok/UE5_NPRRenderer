@@ -63,7 +63,7 @@ void FNPRRendererModule::ShutdownModule()
 }
 
 // NPR console-variable overrides, applied/stripped together by ApplyNPRConsoleVariables().
-//   r.shadow.ShadowMapsRenderEarly : NPR shadow pass needs shadow maps available early
+//   r.shadow.ShadowMapsRenderEarly : the NPR light passes read the shadow maps after the base pass
 //   r.Shadow.Virtual.Enable        : VSM unsupported by the NPR shadow path
 //   r.Visibility.LocalLightPrimitiveInteraction : default 2 skips local light-primitive interactions when
 //                                    MegaLights is enabled for the project, leaving point/spot shadow maps

@@ -233,40 +233,6 @@ BEGIN_SHADER_PARAMETER_STRUCT(FNPRRenderLightParameters, )
 END_SHADER_PARAMETER_STRUCT()
 
 //=============================================================================
-// FNPRDeferredShadowPS - Applies NPR shadow color from GBuffer.CustomData.rgb
-// Engine's SkyLight pass handles actual sky lighting.
-// This pass only adds shadow color based on accumulated ShadowMask.
-//=============================================================================
-
-class FNPRDeferredShadowPS : public FGlobalShader
-{
-	DECLARE_GLOBAL_SHADER(FNPRDeferredShadowPS);
-	SHADER_USE_PARAMETER_STRUCT(FNPRDeferredShadowPS, FGlobalShader);
-
-	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
-		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
-		SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FSceneTextureUniformParameters, SceneTextures)
-		
-		// Shadow mask texture (accumulated from light passes with Max blend)
-		// 0 = fully in shadow (no lights), 1 = fully lit (any light illuminates)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, ShadowMaskTexture)
-		SHADER_PARAMETER_SAMPLER(SamplerState, ShadowMaskSampler)
-		RENDER_TARGET_BINDING_SLOTS()
-	END_SHADER_PARAMETER_STRUCT()
-
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
-	{
-		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
-	}
-};
-
-// Pass parameters for NPR Deferred Shadow (VS + PS combined)
-BEGIN_SHADER_PARAMETER_STRUCT(FNPRDeferredShadowPassParameters, )
-	SHADER_PARAMETER_STRUCT_INCLUDE(FNPRDeferredLightVS::FParameters, VS)
-	SHADER_PARAMETER_STRUCT_INCLUDE(FNPRDeferredShadowPS::FParameters, PS)
-END_SHADER_PARAMETER_STRUCT()
-
-//=============================================================================
 // FNPRSkyLightPS - NPR-dedicated sky light + reflection
 // Sky data (SH irradiance + convolved cubemap) from the SkyLight proxy and the scene's sky capture; the
 // engine's sky terms on opaque surfaces do not run under NPR (FNPRSceneViewExtension::PreRenderView_RenderThread).
@@ -295,6 +261,9 @@ class FNPRSkyLightPS : public FGlobalShader
 		SHADER_PARAMETER(float, NPRSkyMaxMip)
 		SHADER_PARAMETER_RDG_TEXTURE(TextureCube, NPRSkyCubemap)
 		SHADER_PARAMETER_SAMPLER(SamplerState, NPRSkyCubemapSampler)
+
+		// The light passes' shadow mask: the NPR sky ambient takes the shadow color where it has no light
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, NPRShadowMaskTexture)
 
 		// The engine SSR pass's inputs (FSSRCommonParameters + FSSRPassCommonParameters in ScreenSpaceRayTracing.cpp)
 		SHADER_PARAMETER(FVector4f, SSRParams)
@@ -359,7 +328,8 @@ END_SHADER_PARAMETER_STRUCT()
 
 namespace NPRLightRendering
 {
-	// Shadow mask: light passes write it (max blend), the shadow color pass reads it
+	// Shadow mask: light passes write how lit each pixel is (max blend), RenderNPRSkyLight shades the NPR sky ambient
+	// and reflection by it
 	FRDGTextureDesc GetShadowMaskDesc(FIntPoint Extent);
 
 	// Lighting channels per pixel, copied from the scene stencil as the engine's
@@ -383,23 +353,17 @@ namespace NPRLightRendering
 		FRDGTextureRef LightingChannelsTexture,
 		FRDGTextureRef ShadowMaskTexture);
 	
-	// Apply shadow tint from GBuffer.CustomData.rgb
-	// Reads ShadowMaskTexture and adds tint color to shadowed areas
-	void RenderNPRShadow(
-		FRDGBuilder& GraphBuilder,
-		const FViewInfo& View,
-		const FMinimalSceneTextures& SceneTextures,
-		FRDGTextureRef ShadowMaskTexture);
-
 	// NPR sky light + reflection (ambient diffuse + metallic capture/sky/SSR reflection), additive to
 	// SceneColor. Always runs (captures/SSR are sky-light independent); the SKY terms are gated by:
 	//   bSkyLightingEnabled    - SkyLighting show flag -> sky cubemap (specular + diffuse source)
 	//   bDiffuseAmbientEnabled - GlobalIllumination show flag -> sky SH diffuse ambient (indirect)
+	// The NPR sky ambient takes the shadow color where ShadowMaskTexture has no light.
 	void RenderNPRSkyLight(
 		FRDGBuilder& GraphBuilder,
 		const FScene* Scene,
 		const FViewInfo& View,
 		const FMinimalSceneTextures& SceneTextures,
 		bool bSkyLightingEnabled,
-		bool bDiffuseAmbientEnabled);
+		bool bDiffuseAmbientEnabled,
+		FRDGTextureRef ShadowMaskTexture);
 }

@@ -15,7 +15,7 @@
 //
 // Diffuse:  engine Lambert (DiffuseColor / PI), modulated by the toon shadow bands.
 // Specular: Engine's GGX identical to DefaultLitBxDF (SpecularGGX + energy conservation).
-//           shadowMask applied to specular inside BxDF (accumulator omits it).
+//           Lit side only; the lit amount is applied inside BxDF (accumulator omits it).
 // Caller must NOT multiply by Shadow.SurfaceShadow again.
 //=============================================================================
 
@@ -43,9 +43,6 @@ FDirectLighting NPRLitBxDF(FGBufferData GBuffer, half3 N, half3 V, half3 L, floa
 
     // Decode NPR parameters (lower 4 bits of each channel)
     float shadowThreshold   = DecodeNPR(GBuffer.Metallic);
-#if LIGHT_SOURCE_SHAPE == 0
-    float shadowBrightness  = DecodeNPR(GBuffer.Specular);
-#endif
     float shadowSoftness    = DecodeNPR(GBuffer.Roughness);
 
     //=========================================================================
@@ -63,41 +60,34 @@ FDirectLighting NPRLitBxDF(FGBufferData GBuffer, half3 N, half3 V, half3 L, floa
         surfaceShadow = lerp(csmSharp, csmSmooth, shadowSoftness);
     }
 
-    // Final shadow mask
-    // Directional light: lambert shadow + surface shadow with brightness remapping
+    // Lit amount (0: in shadow)
+    // Directional light: lambert shadow + surface shadow
     // Point/Spot/Rect: only surface shadow
 #if LIGHT_SOURCE_SHAPE == 0
     float HNoL = dot(N, L) * 0.5 + 0.5;
     float lambertShadow = smoothstep(shadowThreshold, shadowThreshold + max(0.00001, shadowSoftness * 0.5), HNoL);
-    float shadowMask = lerp(shadowBrightness, 1.0, min(lambertShadow, surfaceShadow));
+    float lit = min(lambertShadow, surfaceShadow);
 #else
-    float shadowMask = surfaceShadow;
+    float lit = surfaceShadow;
 #endif
-    
-    // Output shadow mask for MRT (Max blend: any light illuminating removes tint)
-    OutShadowMask = shadowMask;
+
+    // The light passes' shadow mask (max blend): the sky pass shades the shadow tint where it is 0
+    OutShadowMask = lit;
 
     // Energy normalized as the engine's DefaultLitBxDF (Diffuse_Lambert), so NPR and PBR pixels respond
     // alike to light intensity: the lit toon band equals Lambert at N.L = 1.
-    float3 litColor = Diffuse_Lambert(GBuffer.DiffuseColor) * AreaLight.FalloffColor;
-
     // Match the engine's local-light distance falloff.  Toon banding replaces
     // the engine's Lambert NoL term, but it must not discard capsule/point
     // inverse-square falloff supplied by the integration context.
-    Lighting.Diffuse = litColor * (Falloff * shadowMask);
+    Lighting.Diffuse = Diffuse_Lambert(GBuffer.DiffuseColor) * AreaLight.FalloffColor * (Falloff * lit);
 
     //=========================================================================
     // Specular: Engine's GGX (identical to DefaultLitBxDF, non-anisotropic path)
-    // Only computed when not fully in shadow
+    // Lit side only: none in shadow
     // NPR accumulator omits Shadow.SurfaceShadow multiply.
     //=========================================================================
-#if LIGHT_SOURCE_SHAPE == 0
     BRANCH
-    if (shadowMask > shadowBrightness)
-#else
-    BRANCH
-    if (shadowMask > 0)
-#endif
+    if (lit > 0)
     {
         BxDFContext Context;
         Init(Context, N, V, L);
@@ -118,7 +108,7 @@ FDirectLighting NPRLitBxDF(FGBufferData GBuffer, half3 N, half3 V, half3 L, floa
         //Lighting.Specular *= ComputeEnergyConservation(EnergyTerms);
 
         // Apply shadow to specular (NPR accumulator omits Shadow.SurfaceShadow multiply)
-        Lighting.Specular *= shadowMask;
+        Lighting.Specular *= lit;
     }
 
     return Lighting;

@@ -3,8 +3,10 @@
 // pass (which the NPR renderer disables).
 //
 //   Diffuse  : NPRSkyDiffuse (inlined) — NPR toon ambient from sky SH irradiance.
+//            NPR pixels: the shadow tint where no light reached (the light passes' shadow mask).
 //   Specular : the engine's reflection environment (captures + sky via CompositeReflectionCapturesAndSkylightTWS),
 //              with the engine's screen-space reflection (ScreenSpaceReflections) as its reflection input.
+//              NPR pixels: on their lit side only.
 //
 // Sky data is bound in C++ (RenderNPRSkyLight): real-time capture or baked SkyLight proxy, or a black
 // dummy when the scene has no sky light (captures/SSR still render).
@@ -51,6 +53,9 @@ float NPRSkyMaxMip;
 
 TextureCube NPRSkyCubemap;
 SamplerState NPRSkyCubemapSampler;
+
+// The light passes' shadow mask: how lit an NPR pixel is by its most lit light (0: no light reached it)
+Texture2D NPRShadowMaskTexture;
 
 //=============================================================================
 // Reflection environment: the engine's ReflectionEnvironmentPixelShader.usf ReflectionEnvironment and GatherRadiance,
@@ -191,13 +196,18 @@ float3 NPRGetSkySHAmbient(float3 Normal)
 }
 
 //=============================================================================
-// NPR Sky Diffuse (ambient) — no NoL toon band (sky has no direction L) and no occlusion (no SSAO under NPR).
-// skyIrradiance is NPRGetSkySHAmbient already multiplied by SkyColor.
+// NPR Sky Diffuse (ambient) — no NoL toon band. lit: the light passes' shadow mask. Where no light reached, the
+// shadow tint (1 - Opacity) goes from the base color under the sky (0) to the shadow color as is on screen (1).
+// Scaled by the material AO (no SSAO under NPR). skyIrradiance: NPRGetSkySHAmbient * SkyColor.
 //=============================================================================
 
-float3 NPRSkyDiffuse(FGBufferData GBuffer, float3 skyIrradiance)
+float3 NPRSkyDiffuse(FGBufferData GBuffer, float3 skyIrradiance, float lit)
 {
-    return GBuffer.DiffuseColor * skyIrradiance;
+    // The color turns first, the light leaves the sky later
+    const float tint = 1.0 - GBuffer.CustomData.a;
+    const float3 shadowAlbedo = lerp(GBuffer.DiffuseColor, ExtractSubsurfaceColor(GBuffer), 1.0 - Square(1.0 - tint));
+    const float3 shadowLight = lerp(skyIrradiance, rcp(View.PreExposure), Square(tint));
+    return lerp(shadowAlbedo * shadowLight, GBuffer.DiffuseColor * skyIrradiance, lit) * GBuffer.GBufferAO;
 }
 
 //=============================================================================
@@ -243,7 +253,7 @@ float3 NPRSkyDiffusePBR(FGBufferData GBuffer, float3 DiffuseColor, float3 SkyIrr
 
 //=============================================================================
 // Main Pixel Shader (fullscreen, additive to SceneColor)
-// Input layout matches the directional/fullscreen FNPRDeferredLightVS (same as NPRShadow).
+// Input layout matches the directional/fullscreen FNPRDeferredLightVS.
 //=============================================================================
 
 void MainPS(
@@ -274,15 +284,18 @@ void MainPS(
         float3 SpecularColor = GBuffer.SpecularColor;
         RemapClearCoatDiffuseAndSpecularColor(GBuffer, NoV, DiffuseColor, SpecularColor);
 
-        // Diffuse ambient per shading model: NPR pixels get the toon ambient (no subsurface color added,
-        // CustomData.rgb is the NPR shadow color); other models get the engine-equivalent PBR sky diffuse.
+        // Diffuse ambient per shading model: NPR pixels get the toon ambient (the subsurface color is the NPR
+        // shadow color, not added); other models get the engine-equivalent PBR sky diffuse.
         // The reflection below keeps the engine's per-normal SkyIrradiance for every model.
         float3 Diffuse;
+        // How much of the reflection shows: NPR pixels reflect on their lit side only, as their direct specular
+        float ReflectionScale = 1.0;
         BRANCH
         if (IsNPRShadingModel(GBuffer.ShadingModelID))
         {
             const float3 NPRSkyAmbient = NPRGetSkySHAmbient(GBuffer.WorldNormal) * NPRSkyColor;
-            Diffuse = NPRSkyDiffuse(GBuffer, NPRSkyAmbient);
+            ReflectionScale = NPRShadowMaskTexture.Load(int3(SvPosition.xy, 0)).r;
+            Diffuse = NPRSkyDiffuse(GBuffer, NPRSkyAmbient, ReflectionScale);
         }
         else
         {
@@ -292,10 +305,10 @@ void MainPS(
 
         // Specular reflection, as the engine's sky pass: none on hair
         BRANCH
-        if (GBuffer.ShadingModelID != SHADINGMODELID_HAIR)
+        if (GBuffer.ShadingModelID != SHADINGMODELID_HAIR && ReflectionScale > 0)
         {
-            OutColor.rgb += NPRReflectionEnvironment(GBuffer, SpecularColor, SvPosition.xy, TranslatedWorldPos, V,
-                SkyIrradiance);
+            OutColor.rgb += ReflectionScale * NPRReflectionEnvironment(GBuffer, SpecularColor, SvPosition.xy,
+                TranslatedWorldPos, V, SkyIrradiance);
         }
     }
 }

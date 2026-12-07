@@ -33,7 +33,7 @@ private:
     static UMaterialExpressionCustom* CreateCustomNode(UMaterialFunction* MF,
         const TArray<UMaterialExpressionFunctionInput*>& Inputs);
     static void CreateOutputNodes(UMaterialFunction* MF,
-        UMaterialExpressionCustom* CustomNode);
+        UMaterialExpressionCustom* CustomNode, const TArray<UMaterialExpressionFunctionInput*>& Inputs);
 };
 
 #endif // WITH_EDITOR

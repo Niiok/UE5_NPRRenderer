@@ -101,7 +101,6 @@ EShaderPermutationPrecacheRequest FNPRSkyLightPS::ShouldPrecachePermutation(cons
 //=============================================================================
 
 IMPLEMENT_GLOBAL_SHADER(FNPRDeferredLightPS, "/Plugin/NPRRenderer/Private/NPRLightPixelShader.usf", "MainPS", SF_Pixel);
-IMPLEMENT_GLOBAL_SHADER(FNPRDeferredShadowPS, "/Plugin/NPRRenderer/Private/NPRShadowPixelShader.usf", "MainPS", SF_Pixel);
 IMPLEMENT_GLOBAL_SHADER(FNPRSkyLightPS, "/Plugin/NPRRenderer/Private/NPRSkyLightPixelShader.usf", "MainPS", SF_Pixel);
 
 //=============================================================================
@@ -147,7 +146,7 @@ static void SetupNPRLightGraphicsPSOState(
 	bool bReverseCulling,
 	FGraphicsPipelineStateInitializer& GraphicsPSOInit)
 {
-	// RT0 SceneColor: additive. RT1 shadow mask: max, so any light that lights the pixel removes the shadow color.
+	// RT0 SceneColor: additive. RT1 shadow mask: max, how lit the pixel is by its most lit light.
 	GraphicsPSOInit.BlendState = TStaticBlendState<
 		CW_RGBA, BO_Add, BF_One, BF_One, BO_Add, BF_One, BF_One,
 		CW_RED,  BO_Max, BF_One, BF_One, BO_Max, BF_One, BF_One
@@ -187,8 +186,8 @@ static void SetupNPRLightGraphicsPSOState(
 	}
 }
 
-// Shadow color and sky passes: fullscreen, additive to SceneColor. bDepthBounds: the pass binds scene depth and
-// skips the sky (BindDepthForDepthBounds).
+// Sky pass: fullscreen, additive to SceneColor. bDepthBounds: the pass binds scene depth and skips the sky
+// (BindDepthForDepthBounds).
 static void SetupNPRFullscreenAdditivePSOState(bool bDepthBounds, FGraphicsPipelineStateInitializer& GraphicsPSOInit)
 {
 	GraphicsPSOInit.BlendState = TStaticBlendState<CW_RGBA, BO_Add, BF_One, BF_One, BO_Add, BF_One, BF_One>::GetRHI();
@@ -199,8 +198,8 @@ static void SetupNPRFullscreenAdditivePSOState(bool bDepthBounds, FGraphicsPipel
 	GraphicsPSOInit.BoundShaderState.VertexDeclarationRHI = GFilterVertexDeclaration.VertexDeclarationRHI;
 }
 
-// The shadow color and sky passes bind scene depth only for the depth bounds test, as the engine's reflection and
-// sky pass: without the test, binding it would load depth for nothing on tile-based GPUs.
+// The sky pass binds scene depth only for the depth bounds test, as the engine's reflection and sky pass: without
+// the test, binding it would load depth for nothing on tile-based GPUs.
 static bool BindDepthForDepthBounds(const FMinimalSceneTextures& SceneTextures, FRenderTargetBindingSlots& RenderTargets)
 {
 	if (!NPRLightRenderingUtils::UseDepthBoundsTest())
@@ -685,80 +684,6 @@ void RenderNPRLight(
 }
 
 //=============================================================================
-// NPR Shadow Rendering
-// Applies NPR shadow color from GBuffer.CustomData.rgb based on ShadowMask.
-// Engine's SkyLight pass handles actual sky lighting.
-//=============================================================================
-
-void RenderNPRShadow(
-	FRDGBuilder& GraphBuilder,
-	const FViewInfo& View,
-	const FMinimalSceneTextures& SceneTextures,
-	FRDGTextureRef ShadowMaskTexture)
-{
-	// Allocate pass parameters
-	FNPRDeferredShadowPassParameters* PassParameters = GraphBuilder.AllocParameters<FNPRDeferredShadowPassParameters>();
-	
-	// PS parameters
-	PassParameters->PS.View = View.ViewUniformBuffer;
-	PassParameters->PS.SceneTextures = SceneTextures.UniformBuffer;
-	
-	// Shadow mask texture (accumulated from light passes with Max blend)
-	PassParameters->PS.ShadowMaskTexture = ShadowMaskTexture;
-	PassParameters->PS.ShadowMaskSampler = TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
-	
-	// Render target: additive to SceneColor
-	PassParameters->PS.RenderTargets[0] = FRenderTargetBinding(SceneTextures.Color.Target, ERenderTargetLoadAction::ELoad);
-	const bool bDepthBounds = BindDepthForDepthBounds(SceneTextures, PassParameters->PS.RenderTargets);
-	
-	// VS parameters (fullscreen mode)
-	PassParameters->VS = FNPRDeferredLightVS::GetParameters(View);
-	
-	// Get pixel shader
-	TShaderMapRef<FNPRDeferredShadowPS> PixelShader(View.ShaderMap);
-
-	GraphBuilder.AddPass(
-		RDG_EVENT_NAME("Shadow::NPRDeferred"),
-		PassParameters,
-		ERDGPassFlags::Raster,
-		[&View, PixelShader, PassParameters, bDepthBounds](FRDGAsyncTask, FRHICommandList& RHICmdList)
-	{
-		FGraphicsPipelineStateInitializer GraphicsPSOInit;
-		RHICmdList.ApplyCachedRenderTargets(GraphicsPSOInit);
-		SetupNPRFullscreenAdditivePSOState(bDepthBounds, GraphicsPSOInit);
-
-		// Vertex shader (fullscreen mode)
-		FNPRDeferredLightVS::FPermutationDomain PermutationVectorVS;
-		PermutationVectorVS.Set<FNPRDeferredLightVS::FRadialLight>(false);
-		TShaderMapRef<FNPRDeferredLightVS> VertexShader(View.ShaderMap, PermutationVectorVS);
-
-		GraphicsPSOInit.BoundShaderState.VertexShaderRHI = VertexShader.GetVertexShader();
-		GraphicsPSOInit.BoundShaderState.PixelShaderRHI = PixelShader.GetPixelShader();
-		ValidateNPRPSOPrecacheState(GraphicsPSOInit);
-
-		SetGraphicsPipelineState(RHICmdList, GraphicsPSOInit, 0);
-		SetDepthBoundsExcludingSky(RHICmdList, GraphicsPSOInit);
-		
-		RHICmdList.SetViewport(View.ViewRect.Min.X, View.ViewRect.Min.Y, 0.0f, View.ViewRect.Max.X, View.ViewRect.Max.Y, 1.0f);
-		
-		SetShaderParameters(RHICmdList, VertexShader, VertexShader.GetVertexShader(), PassParameters->VS);
-		SetShaderParameters(RHICmdList, PixelShader, PixelShader.GetPixelShader(), PassParameters->PS);
-		
-		// Draw fullscreen quad
-		DrawRectangle(
-			RHICmdList,
-			0, 0,
-			View.ViewRect.Width(), View.ViewRect.Height(),
-			View.ViewRect.Min.X, View.ViewRect.Min.Y,
-			View.ViewRect.Width(), View.ViewRect.Height(),
-			FIntPoint(View.ViewRect.Width(), View.ViewRect.Height()),
-			View.GetSceneTexturesConfig().Extent,
-			VertexShader,
-			EDRF_UseTriangleOptimization);
-	});
-}
-
-//=============================================================================
 // NPR Sky Light + Reflection
 // NPR-dedicated replacement for the engine's PBR sky pass. Sky data is sourced from the SkyLight
 // proxy and the scene's sky capture, and tinted without the view's SkylightScale
@@ -863,7 +788,8 @@ void RenderNPRSkyLight(
 	const FViewInfo& View,
 	const FMinimalSceneTextures& SceneTextures,
 	bool bSkyLightingEnabled,
-	bool bDiffuseAmbientEnabled)
+	bool bDiffuseAmbientEnabled,
+	FRDGTextureRef ShadowMaskTexture)
 {
 	const FSkyLightSceneProxy* Sky = Scene ? Scene->SkyLight : nullptr;
 
@@ -944,6 +870,7 @@ void RenderNPRSkyLight(
 	}
 	PassParameters->PS.NPRSkyColor = FVector3f(SkyColor.R, SkyColor.G, SkyColor.B);
 	PassParameters->PS.NPRSkyAmbientDirectionality = FMath::Clamp(CVarNPRSkyAmbientDirectionality.GetValueOnRenderThread(), 0.0f, 1.0f);
+	PassParameters->PS.NPRShadowMaskTexture = ShadowMaskTexture;
 
 	// ---- SSR: the engine's ScreenSpaceReflections, bound as RenderScreenSpaceReflections (not exported) binds it ----
 	// SSR runs where the engine would trace it (DeferredLighting=false skips the engine's reflection pass, so
@@ -1104,8 +1031,8 @@ void RenderNPRSkyLight(
 //=============================================================================
 // PSO precaching, as the engine's DeferredLightGlobalPSOCollector: the light pass permutations the current
 // configuration renders with (ShouldPrecachePermutation) in every pipeline state the pass draws them with,
-// plus the shadow color pass and the sky pass permutations the configuration renders with. States come from the
-// setup functions the passes use.
+// plus the sky pass permutations the configuration renders with. States come from the setup functions the passes
+// use.
 //=============================================================================
 
 void NPRLightGlobalPSOCollector(
@@ -1202,7 +1129,7 @@ void NPRLightGlobalPSOCollector(
 		}
 	}
 
-	// Shadow color and sky passes: fullscreen, SceneColor, and scene depth with the depth bounds test (BindDepthForDepthBounds)
+	// Sky pass: fullscreen, SceneColor, and scene depth with the depth bounds test (BindDepthForDepthBounds)
 	const bool bFullscreenDepthBounds = NPRLightRenderingUtils::UseDepthBoundsTest();
 	FGraphicsPipelineRenderTargetsInfo FullscreenTargetsInfo = SceneColorTargetsInfo;
 	if (bFullscreenDepthBounds)
@@ -1214,22 +1141,16 @@ void NPRLightGlobalPSOCollector(
 	FullscreenPermutationVectorVS.Set<FNPRDeferredLightVS::FRadialLight>(false);
 	TShaderMapRef<FNPRDeferredLightVS> FullscreenVertexShader(GlobalShaderMap, FullscreenPermutationVectorVS);
 
-	auto AddFullscreenAdditivePSO = [&](FRHIPixelShader* PixelShaderRHI)
-	{
-		FGraphicsPipelineStateInitializer GraphicsPSOInit;
-		SetupNPRFullscreenAdditivePSOState(bFullscreenDepthBounds, GraphicsPSOInit);
-		GraphicsPSOInit.BoundShaderState.VertexShaderRHI = FullscreenVertexShader.GetVertexShader();
-		GraphicsPSOInit.BoundShaderState.PixelShaderRHI = PixelShaderRHI;
-		AddPSOInitializer(GraphicsPSOInit, FullscreenTargetsInfo);
-	};
-	AddFullscreenAdditivePSO(TShaderMapRef<FNPRDeferredShadowPS>(GlobalShaderMap).GetPixelShader());
-
 	FGlobalShaderType& SkyShaderType = FNPRSkyLightPS::GetStaticType();
 	for (int32 PermutationId = 0; PermutationId < SkyShaderType.GetPermutationCount(); PermutationId++)
 	{
 		if (FRHIPixelShader* PixelShaderRHI = GetPrecachedPixelShader(SkyShaderType, PermutationId))
 		{
-			AddFullscreenAdditivePSO(PixelShaderRHI);
+			FGraphicsPipelineStateInitializer GraphicsPSOInit;
+			SetupNPRFullscreenAdditivePSOState(bFullscreenDepthBounds, GraphicsPSOInit);
+			GraphicsPSOInit.BoundShaderState.VertexShaderRHI = FullscreenVertexShader.GetVertexShader();
+			GraphicsPSOInit.BoundShaderState.PixelShaderRHI = PixelShaderRHI;
+			AddPSOInitializer(GraphicsPSOInit, FullscreenTargetsInfo);
 		}
 	}
 }

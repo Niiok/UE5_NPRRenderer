@@ -9,6 +9,7 @@
 #include "Materials/MaterialExpressionFunctionOutput.h"
 #include "Materials/MaterialExpressionCustom.h"
 #include "Materials/MaterialExpressionComponentMask.h"
+#include "Materials/MaterialExpressionOneMinus.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "UObject/Package.h"
 #include "UObject/SavePackage.h"
@@ -87,14 +88,14 @@ UMaterialFunction* FNPRMaterialFunctionFactory::BuildAndSave(const FString& File
     UMaterialFunction* MF = NewObject<UMaterialFunction>(Package, *AssetName(), RF_Public | RF_Standalone | RF_Transactional);
     if (!MF)      { UE_LOG(LogTemp, Error, TEXT("NPR: NewObject failed"));     return nullptr; }
 
-    MF->Description = TEXT("PBR (M/S/R) + NPR 파라미터를 4+4 bit으로 인코딩합니다.");
+    MF->Description = TEXT("PBR (M/S/R) + NPR 파라미터를 4+4 bit으로 인코딩하고, 그림자 색과 틴트를 Subsurface Color와 Opacity로 내보냅니다.");
     MF->bExposeToLibrary = true;
     MF->LibraryCategoriesText.Add(FText::FromString(TEXT("NPR")));
 
     TArray<UMaterialExpressionFunctionInput*> Inputs;
     CreateInputNodes(MF, Inputs);
     UMaterialExpressionCustom* CustomNode = CreateCustomNode(MF, Inputs);
-    CreateOutputNodes(MF, CustomNode);
+    CreateOutputNodes(MF, CustomNode, Inputs);
 
     // 디렉토리 생성
     const FString Dir = FPaths::GetPath(FileName);
@@ -126,17 +127,28 @@ UMaterialFunction* FNPRMaterialFunctionFactory::BuildAndSave(const FString& File
 // Node builders
 // ─────────────────────────────────────────────────────────────────────────────
 
+static UMaterialExpressionFunctionInput* FindInput(const TArray<UMaterialExpressionFunctionInput*>& Inputs, FName Name)
+{
+    UMaterialExpressionFunctionInput* const* Found = Inputs.FindByPredicate(
+        [Name](const UMaterialExpressionFunctionInput* Input) { return Input->InputName == Name; });
+    check(Found);
+    return *Found;
+}
+
 void FNPRMaterialFunctionFactory::CreateInputNodes(UMaterialFunction* MF,
     TArray<UMaterialExpressionFunctionInput*>& OutInputs)
 {
-    struct FDef { FName Name; FString Desc; float Default; };
+    struct FDef { FName Name; FString Desc; EFunctionInputType Type; float Default; };
+    // NPR defaults are exact 4-bit levels (k / 15): the encoding rounds x * 15
     const TArray<FDef> Defs = {
-        { TEXT("Metallic"),             TEXT("PBR Metallic (0~1)"),          0.0f },
-        { TEXT("Specular"),             TEXT("PBR Specular (0~1)"),          0.5f },
-        { TEXT("Roughness"),            TEXT("PBR Roughness (0~1)"),         0.5f },
-        { TEXT("NPR_ShadowThreshold"),  TEXT("NPR Shadow Threshold (0~1)"),  0.5f },
-        { TEXT("NPR_ShadowBrightness"), TEXT("NPR Shadow Brightness (0~1)"), 0.5f },
-        { TEXT("NPR_ShadowSoftness"),   TEXT("NPR Shadow Softness (0~1)"),   0.5f },
+        { TEXT("Metallic"),            TEXT("PBR Metallic (0~1)"),                                 FunctionInput_Scalar,  0.0f },
+        { TEXT("Specular"),            TEXT("PBR Specular (0~1)"),                                 FunctionInput_Scalar,  0.5f },
+        { TEXT("Roughness"),           TEXT("PBR Roughness (0~1)"),                                FunctionInput_Scalar,  0.5f },
+        { TEXT("NPR_ShadowColor"),     TEXT("NPR Shadow Color (the shadow tint's color)"),         FunctionInput_Vector3, 0.0f },
+        { TEXT("NPR_ShadowTint"),      TEXT("NPR Shadow Tint (0: plain shadow, 1: shadow color as is)"), FunctionInput_Scalar, 0.0f },
+        { TEXT("NPR_ShadowThreshold"), TEXT("NPR Shadow Threshold (0~1)"),                         FunctionInput_Scalar,  8.0f / 15.0f },
+        { TEXT("NPR_ShadowSoftness"),  TEXT("NPR Shadow Softness (0~1)"),                          FunctionInput_Scalar,  2.0f / 15.0f },
+        { TEXT("NPR_Reserved"),        TEXT("Reserved: encoded in Specular, not read by the renderer"), FunctionInput_Scalar, 0.0f },
     };
 
     for (int32 i = 0; i < Defs.Num(); ++i)
@@ -144,7 +156,7 @@ void FNPRMaterialFunctionFactory::CreateInputNodes(UMaterialFunction* MF,
         UMaterialExpressionFunctionInput* Node = NewObject<UMaterialExpressionFunctionInput>(MF);
         Node->InputName                 = Defs[i].Name;
         Node->Description               = Defs[i].Desc;
-        Node->InputType                 = EFunctionInputType::FunctionInput_Scalar;
+        Node->InputType                 = Defs[i].Type;
         Node->PreviewValue              = FVector4f(Defs[i].Default, 0, 0, 0);
         Node->bUsePreviewValueAsDefault = true;
         Node->SortPriority              = i;
@@ -160,57 +172,71 @@ UMaterialExpressionCustom* FNPRMaterialFunctionFactory::CreateCustomNode(
     const TArray<UMaterialExpressionFunctionInput*>& Inputs)
 {
     UMaterialExpressionCustom* Node = NewObject<UMaterialExpressionCustom>(MF);
-    Node->Code        = TEXT("return EncodeNPR_MSR(Metallic, Specular, Roughness, NPR_ShadowThreshold, NPR_ShadowBrightness, NPR_ShadowSoftness);");
+    Node->Code        = TEXT("return EncodeNPR_MSR(Metallic, Specular, Roughness, NPR_ShadowThreshold, NPR_Reserved, NPR_ShadowSoftness);");
     Node->OutputType  = CMOT_Float3;
     Node->Description = TEXT("NPR 4+4 Bit Encoder");
     Node->IncludeFilePaths.Add(TEXT("/Plugin/NPRRenderer/Public/NPREncoding.ush"));
     Node->MaterialExpressionEditorX = 0;
     Node->MaterialExpressionEditorY = 200;
 
-    const TArray<FString> Names = {
+    const FName Names[] = {
         TEXT("Metallic"), TEXT("Specular"), TEXT("Roughness"),
-        TEXT("NPR_ShadowThreshold"), TEXT("NPR_ShadowBrightness"), TEXT("NPR_ShadowSoftness")
+        TEXT("NPR_ShadowThreshold"), TEXT("NPR_Reserved"), TEXT("NPR_ShadowSoftness")
     };
 
     Node->Inputs.Empty();
-    for (int32 i = 0; i < Inputs.Num() && i < Names.Num(); ++i)
+    for (const FName Name : Names)
     {
-        FCustomInput CI;
-        CI.InputName = FName(*Names[i]);
-        Node->Inputs.Add(CI);
-        Node->Inputs[i].Input.Connect(0, Inputs[i]);
+        FCustomInput& CI = Node->Inputs.AddDefaulted_GetRef();
+        CI.InputName = Name;
+        CI.Input.Connect(0, FindInput(Inputs, Name));
     }
 
     MF->GetExpressionCollection().AddExpression(Node);
     return Node;
 }
 
+// Outputs for the material's inputs, in the order of the material output node's pins: the encoded M/S/R,
+// 1 - the shadow tint as the Opacity (the renderer reads the tint presence as 1 - Opacity, so an unconnected
+// Opacity of 1 is no tint) and the shadow color as the Subsurface Color
 void FNPRMaterialFunctionFactory::CreateOutputNodes(UMaterialFunction* MF,
-    UMaterialExpressionCustom* CustomNode)
+    UMaterialExpressionCustom* CustomNode, const TArray<UMaterialExpressionFunctionInput*>& Inputs)
 {
-    struct FDef { FName Name; FString Desc; bool R, G, B; float Y; };
+    auto AddMask = [MF, CustomNode](bool R, bool G, bool B, float Y)
+    {
+        UMaterialExpressionComponentMask* Mask = NewObject<UMaterialExpressionComponentMask>(MF);
+        Mask->R = R; Mask->G = G; Mask->B = B; Mask->A = false;
+        Mask->MaterialExpressionEditorX = 200;
+        Mask->MaterialExpressionEditorY = Y;
+        Mask->Input.Connect(0, CustomNode);
+        MF->GetExpressionCollection().AddExpression(Mask);
+        return Mask;
+    };
+
+    UMaterialExpressionOneMinus* Opacity = NewObject<UMaterialExpressionOneMinus>(MF);
+    Opacity->MaterialExpressionEditorX = 200;
+    Opacity->MaterialExpressionEditorY = 400.f;
+    Opacity->Input.Connect(0, FindInput(Inputs, TEXT("NPR_ShadowTint")));
+    MF->GetExpressionCollection().AddExpression(Opacity);
+
+    struct FDef { FName Name; FString Desc; UMaterialExpression* Source; float Y; };
     const TArray<FDef> Defs = {
-        { TEXT("Metallic"),  TEXT("Encoded Metallic"),  true,  false, false, 100.f },
-        { TEXT("Specular"),  TEXT("Encoded Specular"),  false, true,  false, 200.f },
-        { TEXT("Roughness"), TEXT("Encoded Roughness"), false, false, true,  300.f },
+        { TEXT("Metallic"),         TEXT("Encoded Metallic"),               AddMask(true,  false, false, 100.f), 100.f },
+        { TEXT("Specular"),         TEXT("Encoded Specular"),               AddMask(false, true,  false, 200.f), 200.f },
+        { TEXT("Roughness"),        TEXT("Encoded Roughness"),              AddMask(false, false, true,  300.f), 300.f },
+        { TEXT("Opacity"),          TEXT("1 - the shadow tint"),            Opacity,                             400.f },
+        { TEXT("Subsurface Color"), TEXT("The shadow color"),               FindInput(Inputs, TEXT("NPR_ShadowColor")), 500.f },
     };
 
     for (int32 i = 0; i < Defs.Num(); ++i)
     {
-        UMaterialExpressionComponentMask* Mask = NewObject<UMaterialExpressionComponentMask>(MF);
-        Mask->R = Defs[i].R; Mask->G = Defs[i].G; Mask->B = Defs[i].B; Mask->A = false;
-        Mask->MaterialExpressionEditorX = 200;
-        Mask->MaterialExpressionEditorY = Defs[i].Y;
-        Mask->Input.Connect(0, CustomNode);
-        MF->GetExpressionCollection().AddExpression(Mask);
-
         UMaterialExpressionFunctionOutput* Out = NewObject<UMaterialExpressionFunctionOutput>(MF);
         Out->OutputName  = Defs[i].Name;
         Out->Description = Defs[i].Desc;
         Out->SortPriority = i;
         Out->MaterialExpressionEditorX = 400;
         Out->MaterialExpressionEditorY = Defs[i].Y;
-        Out->A.Connect(0, Mask);
+        Out->A.Connect(0, Defs[i].Source);
         MF->GetExpressionCollection().AddExpression(Out);
     }
 }

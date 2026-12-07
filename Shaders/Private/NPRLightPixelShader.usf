@@ -89,7 +89,7 @@ float4 GetNPRLightAttenuation(float SceneDepth, float3 TranslatedWorldPosition, 
 //   1. IntegrateBxDF → NPRIntegrateBxDF
 //   2. MaskedLightColor * Shadow.SurfaceShadow → MaskedLightColor (shadow handled in BxDF)
 //   3. No Transmission accumulation (NPR BxDF doesn't compute Transmission)
-//   4. SurfaceShadow returns NPR-styled shadow mask (with brightness) for NPR Shadow pass
+//   4. SurfaceShadow returns how lit the pixel is (the NPR shadow mask the sky pass reads)
 //=============================================================================
 
 FLightAccumulator NPRAccumulateDynamicLighting(
@@ -98,7 +98,7 @@ FLightAccumulator NPRAccumulateDynamicLighting(
     inout float SurfaceShadow)
 {
     // >>> NPR CHANGE: non-NPR shading models use the engine PBR path unchanged <<<
-    // SurfaceShadow = 1: no NPR shadow tint for PBR pixels (the shadow pass also skips them).
+    // SurfaceShadow = 1: PBR pixels write fully lit to the NPR shadow mask (the sky pass reads it on NPR pixels only).
     BRANCH
     if (!IsNPRShadingModel(GBuffer.ShadingModelID))
     {
@@ -146,6 +146,8 @@ FLightAccumulator NPRAccumulateDynamicLighting(
         BRANCH
         if (NPRUsesShadow(GBuffer))
         {
+            // The engine fades contact shadows of subsurface models by the Opacity, which on NPR pixels is
+            // 1 - the shadow tint presence: a full tint has no contact shadow
             const float ContactShadowOpacity = GBuffer.CustomData.a;
             GetShadowTerms(GBuffer.Depth, GBuffer.PrecomputedShadowFactors, GBuffer.ShadingModelID, ContactShadowOpacity,
                 LightData, TranslatedWorldPosition, L, LightAttenuation, Dither, Shadow);
@@ -155,10 +157,8 @@ FLightAccumulator NPRAccumulateDynamicLighting(
 
         const bool bNeedsSeparateSubsurfaceLightAccumulation = UseSubsurfaceProfile(GBuffer.ShadingModelID);
 
-        // >>> NPR CHANGE: Engine early-out removed <<<
-        // Engine: BRANCH if (Shadow.SurfaceShadow + Shadow.TransmissionShadow > 0)
-        // NPR must always execute BxDF because shadow color is applied inside NPRLitBxDF.
-        // Skipping when shadow=0 would produce pure black instead of the intended shadow color.
+        BRANCH
+        if (Shadow.SurfaceShadow + Shadow.TransmissionShadow > 0)
         {
             // >>> NPR CHANGE: IntegrateBxDF → NPRIntegrateBxDF <<<
             FDirectLighting Lighting;
@@ -298,7 +298,7 @@ void MainPS(
             SurfaceShadow);
 
         OutColor.rgb += Radiance.rgb;
-        OutShadowMask = SurfaceShadow;  // NPR shadow mask (with brightness applied)
+        OutShadowMask = SurfaceShadow;  // NPR shadow mask: how lit (0: in shadow)
     }
 
     OutColor.rgb *= GetExposure();
