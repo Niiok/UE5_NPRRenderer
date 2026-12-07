@@ -127,11 +127,9 @@ Direct NPR lighting does not use the Light Grid. Visible lights are collected fr
 
 NPR shading is opt-in per material: set the material's Shading Model to **Preintegrated Skin**. Other shading models are lit as the engine lights them. The material's **Subsurface Color** is the shadow color (see [Shadow Tint](#shadow-tint)).
 
-The plugin generates the `MF_NPR_Encode` material function at `/Game/NPR/MaterialFunctions/MF_NPR_Encode`. It accepts the material's PBR values and NPR shadow controls, then provides encoded outputs for the material's standard inputs.
+The plugin generates the `MF_NPR_Encode` material function at `/Game/NPR/MaterialFunctions/MF_NPR_Encode` when the editor starts and the file is missing. It accepts the material's PBR values and NPR shadow controls, then provides encoded outputs for the material's standard inputs. Its inputs and outputs have fixed Ids, so materials keep their connections when it is generated again: delete it to get the plugin's version back.
 
-Create a duplicate of this generated function in a project-owned folder, for example `/Game/Materials/NPR/MF_NPR_Encode_Project`, and use the duplicate in materials. Treat the generated function as disposable: plugin setup can recreate it, which can break existing material-function connections.
-
-In each material, add a **Material Function Call** to the duplicate and connect its outputs to the corresponding material inputs:
+In each material, add a **Material Function Call** to the function and connect its outputs to the corresponding material inputs:
 
 | Material-function output | Material input |
 | --- | --- |
@@ -140,6 +138,8 @@ In each material, add a **Material Function Call** to the duplicate and connect 
 | `Roughness` | `Roughness` |
 | `Opacity` | `Opacity` |
 | `Subsurface Color` | `Subsurface Color` |
+
+Or select materials in the Content Browser and choose **NPR: Set Up Material** from the context menu. In each material it adds the function call, moves the nodes connected to the output node's `Metallic`, `Specular`, `Roughness` and `Subsurface Color` to the function inputs of the same name and `NPR_ShadowColor`, connects the function outputs to the output node as above, and sets the Shading Model to Preintegrated Skin. A node connected to `Opacity` is disconnected, as the Opacity holds the shadow tint. In a material that already uses the function, it updates that call the same way for the output node's pins not yet connected to it, such as outputs added to a regenerated function; a node on such a pin whose function input is already connected is disconnected. It skips translucent materials and keeps a shading model from a material expression. The changes can be undone and are not saved. A Material Editor open on the material is refreshed from it, which discards its edits not yet applied.
 
 The function inputs are `Metallic`, `Specular`, `Roughness`, and the NPR shadow controls, 0 to 1 but the color:
 
@@ -152,6 +152,10 @@ The function inputs are `Metallic`, `Specular`, `Roughness`, and the NPR shadow 
 | `NPR_Reserved` | Encoded with Specular, not read by the renderer |
 
 Each GBuffer channel holds a PBR value and its NPR control at 16 levels each (`Shaders/Public/NPREncoding.ush`).
+
+#### Material Attributes
+
+For materials that use Material Attributes the plugin also generates `MF_NPR_EncodeAttributes` next to `MF_NPR_Encode`. It takes the attributes and the NPR inputs above but `NPR_Reserved`, encodes the attributes' Metallic, Specular and Roughness with `MF_NPR_Encode`, and returns the attributes with the five outputs above set. Place it right before the output node: blending encoded attributes (`BlendMaterialAttributes`, material layers) breaks them. **NPR: Set Up Material** inserts it there.
 
 ### Blueprint API
 

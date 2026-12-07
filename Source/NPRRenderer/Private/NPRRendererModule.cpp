@@ -8,6 +8,7 @@
 
 #if WITH_EDITOR
 #include "NPRMaterialFunctionFactory.h"
+#include "ToolMenus.h"
 #endif
 
 #define LOCTEXT_NAMESPACE "FNPRRendererModule"
@@ -43,6 +44,10 @@ void FNPRRendererModule::OnPostEngineInit()
 #if WITH_EDITOR
 	// Factory handles Asset Registry wait + file existence check internally
 	FNPRMaterialFunctionFactory::EnsureExists();
+	if (GIsEditor)
+	{
+		UToolMenus::RegisterStartupCallback(FSimpleMulticastDelegate::FDelegate::CreateStatic(&FNPRMaterialFunctionFactory::RegisterMenus));
+	}
 #endif
 }
 
@@ -58,6 +63,12 @@ void FNPRRendererModule::ShutdownModule()
 	NPRConsoleCommands.Reset();
 
 	FCoreDelegates::GetOnPostEngineInit().RemoveAll(this);
+#if WITH_EDITOR
+	if (UToolMenus* ToolMenus = UToolMenus::TryGet())
+	{
+		ToolMenus->UnregisterOwnerByName(TEXT("NPRRenderer"));
+	}
+#endif
 	SceneViewExtension.Reset();
 	UE_LOG(LogNPRRenderer, Log, TEXT("Module shutdown"));
 }

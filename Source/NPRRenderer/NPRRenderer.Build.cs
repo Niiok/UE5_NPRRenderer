@@ -40,7 +40,11 @@ public class NPRRenderer : ModuleRules
 			PrivateDependencyModuleNames.AddRange(new string[]
 			{
 				"UnrealEd",
-				"MaterialEditor"
+				"MaterialEditor",
+				"ToolMenus",
+				"ContentBrowser",
+				"Slate",
+				"SlateCore"
 			});
 		}
 	}
