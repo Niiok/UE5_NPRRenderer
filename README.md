@@ -137,16 +137,6 @@ The function inputs are `Metallic`, `Specular`, `Roughness`, `NPR_ShadowThreshol
 ```blueprint
 Set NPR Enabled (true/false)
 Is NPR Enabled -> bool
-
-Set Toon Steps (3)
-Set Toon Smoothness (0.1)
-Set Shadow Intensity (0.5)
-
-Set Specular Size (0.05)
-Set Specular Intensity (0.8)
-
-Set Rim Color (White)
-Set Rim Power (3.0)
 ```
 
 ### Console Commands
@@ -172,14 +162,27 @@ NPRRenderer/
 │       └── NPREncoding.ush
 └── Source/NPRRenderer/
     ├── Public/
+    │   ├── NPRRendererModule.h
     │   ├── NPRSceneViewExtension.h
     │   ├── NPRLightRendering.h
-    │   └── DeferredLightUniformWrapper.h
+    │   ├── NPRLightRenderingUtils.h
+    │   ├── NPRBlueprintLibrary.h
+    │   ├── NPRMaterialFunctionFactory.h
+    │   ├── DeferredLightUniformWrapper.h
+    │   ├── ForwardLightUniformWrapper.h
+    │   ├── ReflectionCaptureWrapper.h
+    │   └── ReflectionUniformWrapper.h
     └── Private/
+        ├── NPRRendererModule.cpp
         ├── NPRSceneViewExtension.cpp
         ├── NPRLightRendering.cpp
         ├── NPRLightRenderingUtils.cpp
-        └── DeferredLightUniformWrapper.cpp
+        ├── NPRBlueprintLibrary.cpp
+        ├── NPRMaterialFunctionFactory.cpp
+        ├── DeferredLightUniformWrapper.cpp
+        ├── ForwardLightUniformWrapper.cpp
+        ├── ReflectionCaptureWrapper.cpp
+        └── ReflectionUniformWrapper.cpp
 ```
 
 ## License

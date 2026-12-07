@@ -1,7 +1,7 @@
 // NPR Light Rendering Utilities Implementation
 // Replicates engine functions that are not exported with RENDERER_API
 
-#include "NPRLightRenderingUtils.h"  // Now in Public folder
+#include "NPRLightRenderingUtils.h"
 #include "NPRRendererModule.h"
 #include "RHIResourceUtils.h"
 #include "ScenePrivate.h"

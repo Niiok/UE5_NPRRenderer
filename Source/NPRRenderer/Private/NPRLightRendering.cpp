@@ -663,7 +663,7 @@ void RenderNPRLight(
 		PermutationVector.Set<FNPRDeferredLightPS::FSourceTextureDim>(false);
 	}
 	
-	// Shadow type permutation (replaces runtime bUsePointLightShadow / NumCSMCascades check)
+	// Shadow type permutation
 	if (bIsPointCubemapShadow)
 	{
 		PermutationVector.Set<FNPRDeferredLightPS::FShadowTypeDim>(ENPRShadowType::PointCubemap);

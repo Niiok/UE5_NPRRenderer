@@ -35,7 +35,7 @@ enum class ENPRLightSourceShape : uint8
 };
 
 //=============================================================================
-// Shadow Type Enum — compile-time permutation replaces runtime bUsePointLightShadow
+// Shadow Type Enum — a compile-time permutation, so the pixel shader has no runtime branch on the shadow type
 // Mutually exclusive: Point params and CSM params never coexist in GPU cbuffer
 //=============================================================================
 
@@ -63,7 +63,7 @@ class FNPRDeferredLightPS : public FGlobalShader
 	class FSourceTextureDim : SHADER_PERMUTATION_BOOL("USE_SOURCE_TEXTURE");
 	// Shadow quality permutation: 1=NoFiltering, 2=1x1 PCF, 3=3x3 PCF, 4=5x5 PCF
 	class FShadowQualityDim : SHADER_PERMUTATION_RANGE_INT("SHADOW_QUALITY", 1, 4);
-	// Shadow type permutation: None/PointCubemap/Shadow2D — replaces runtime bUsePointLightShadow
+	// Shadow type permutation: None/PointCubemap/Shadow2D
 	class FShadowTypeDim : SHADER_PERMUTATION_ENUM_CLASS("NPR_SHADOW_TYPE", ENPRShadowType);
 
 	using FPermutationDomain = TShaderPermutationDomain<

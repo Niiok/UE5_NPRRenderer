@@ -1,12 +1,10 @@
 // NPR Shadow Pixel Shader
 // Applies NPR shadow color from GBuffer.CustomData.rgb based on accumulated ShadowMask.
-// Engine's SkyLight pass handles actual sky lighting - this pass only adds shadow color.
+// This pass only adds the shadow color; the NPR sky pass (NPRSkyLightPixelShader.usf) runs after it.
 //
 // Flow:
 // 1. NPR Light passes accumulate ShadowMask (Max blend: brightest wins)
 // 2. This pass applies: ShadowColor * (1 - ShadowMask)
-// 3. CustomData.rgb is then cleared so engine's SkyLight doesn't see it
-// 4. Engine's ReflectionEnvironmentSkyLighting runs normally
 
 #include "/Engine/Private/Common.ush"
 #include "/Engine/Private/DeferredShadingCommon.ush"

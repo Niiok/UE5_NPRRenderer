@@ -23,7 +23,7 @@ void FNPRRendererModule::StartupModule()
 	AddShaderSourceDirectoryMapping(TEXT("/Plugin/NPRRenderer"), PluginShaderDir);
 
 	// Defer until engine is fully initialized
-	FCoreDelegates::OnPostEngineInit.AddRaw(this, &FNPRRendererModule::OnPostEngineInit);
+	FCoreDelegates::GetOnPostEngineInit().AddRaw(this, &FNPRRendererModule::OnPostEngineInit);
 
 	SetupNPRConsoleVariables();
 	ApplyNPRConsoleVariables(bNPREnabled);  // apply initial state (default: NPR on)
@@ -57,7 +57,7 @@ void FNPRRendererModule::ShutdownModule()
 	}
 	NPRConsoleCommands.Reset();
 
-	FCoreDelegates::OnPostEngineInit.RemoveAll(this);
+	FCoreDelegates::GetOnPostEngineInit().RemoveAll(this);
 	SceneViewExtension.Reset();
 	UE_LOG(LogNPRRenderer, Log, TEXT("Module shutdown"));
 }
