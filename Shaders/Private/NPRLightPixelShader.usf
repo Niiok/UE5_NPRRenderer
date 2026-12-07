@@ -306,11 +306,13 @@ void MainPS(
     InputParams.ScreenVector = ScreenVector;
 #endif
 
-    // Engine: GBuffer read and early-out — same as engine (non-Substrate path)
-    FScreenSpaceData ScreenSpaceData = GetScreenSpaceData(InputParams.ScreenUV);
+    // Engine: GBuffer read and early-out — same as engine (non-Substrate path). The engine reads SSAO with it
+    // (GetScreenSpaceData); NPR runs before SSAO is computed and the view extension turns SSAO off, so the
+    // ambient occlusion is 1.
+    FGBufferData GBuffer = GetGBufferData(InputParams.ScreenUV);
 
     // Only light pixels marked as using deferred shading (same as engine)
-    BRANCH if (ScreenSpaceData.GBuffer.ShadingModelID > 0
+    BRANCH if (GBuffer.ShadingModelID > 0
 #if USE_LIGHTING_CHANNELS
         && (GetLightingChannelMask(InputParams.ScreenUV) & DeferredLightUniforms.LightingChannelMask)
 #endif
@@ -329,12 +331,12 @@ void MainPS(
         float SurfaceShadow = 0.0f;  // Default to shadow (Max blend: light contribution will brighten)
 
         // NPR: Shadow computed inline instead of reading from engine's shadow projection buffer
-        float4 LightAttenuation = GetLightAttenuationFromShadow(SceneDepth, DerivedParams.TranslatedWorldPosition, ScreenSpaceData.GBuffer.WorldNormal);
+        float4 LightAttenuation = GetLightAttenuationFromShadow(SceneDepth, DerivedParams.TranslatedWorldPosition, GBuffer.WorldNormal);
 
         // NPR lighting (identical flow to engine's GetDynamicLighting, only BxDF replaced)
         float4 Radiance = NPRGetDynamicLighting(
             DerivedParams.TranslatedWorldPosition, DerivedParams.CameraVector,
-            ScreenSpaceData.GBuffer, ScreenSpaceData.AmbientOcclusion,
+            GBuffer, 1.0f /*AmbientOcclusion*/,
             LightData, LightAttenuation, Dither, uint2(InputParams.PixelPos),
             SurfaceShadow);
 

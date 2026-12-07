@@ -17,7 +17,8 @@ public:
 	//~ ISceneViewExtension interface
 	virtual void SetupViewFamily(FSceneViewFamily& InViewFamily) override;
 	virtual void SetupView(FSceneViewFamily& InViewFamily, FSceneView& InView) override;
-	
+	virtual void PreRenderView_RenderThread(FRDGBuilder& GraphBuilder, FSceneView& InView) override;
+
 	//=========================================================================
 	// PC Deferred Hook (RDG-based)
 	// Note: Mobile uses same renderer (SVE cannot disable mobile path)
@@ -30,9 +31,6 @@ public:
 
 private:
 	bool bEnabled = true;
-	// Incoming SkyLighting show flag, captured in SetupNPRShowFlags before NPR forces it off, so the
-	// NPR sky pass can still respect the user's intent (game thread -> render thread, single-view).
-	bool bSkyLightingEnabled = true;
 
 	void SetupNPRShowFlags(FEngineShowFlags& ShowFlags);
 };

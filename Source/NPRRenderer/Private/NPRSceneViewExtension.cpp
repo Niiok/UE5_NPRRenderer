@@ -26,10 +26,9 @@ void FNPRSceneViewExtension::SetupNPRShowFlags(FEngineShowFlags& ShowFlags)
 	// IndirectLightingCache stays ON: the base pass writes GBuffer.IndirectIrradiance from it, which the
 	// NPR reflection pass feeds to the compositor to brighten capture reflections on metal (no sky needed).
 
-	// Capture SkyLighting intent before forcing it off (RenderNPRSkyLight still gates on it). Forcing it off
-	// disables the engine sky apply and zeroes View.SkyLightColor (keeps sky out of the NPR shadow slot).
-	bSkyLightingEnabled = ShowFlags.SkyLighting;
-	ShowFlags.SetSkyLighting(false);           // engine sky diffuse/reflection replaced by RenderNPRSkyLight
+	// SkyLighting stays as is: turned off, the engine skips the real-time sky capture and its SH, which
+	// RenderNPRSkyLight reads, and the sky terms of translucency and fog. Its sky terms on opaque surfaces:
+	// PreRenderView_RenderThread().
 
 	// Lumen is disabled per-view in SetupView() (DynamicGlobalIlluminationMethod=None), not via a show flag.
 }
@@ -49,6 +48,33 @@ void FNPRSceneViewExtension::SetupView(FSceneViewFamily& InViewFamily, FSceneVie
 	// leaving the GlobalIllumination flag on, so IndirectLightingIntensity (the reflection-capture scale)
 	// is preserved. Runs after EndFinalPostprocessSettings, so it reaches the view uniform buffer setup.
 	InView.FinalPostProcessSettings.DynamicGlobalIlluminationMethod = EDynamicGlobalIlluminationMethod::None;
+
+	// No SSAO: the engine computes it after the base pass (CompositionLighting ProcessAfterBasePass), after the
+	// NPR passes in PostRenderBasePassDeferred, and only its own lighting passes read it. A zero intensity
+	// makes the engine skip it (ShouldRenderScreenSpaceAmbientOcclusion).
+	InView.FinalPostProcessSettings.AmbientOcclusionIntensity = 0.0f;
+}
+
+void FNPRSceneViewExtension::PreRenderView_RenderThread(FRDGBuilder& GraphBuilder, FSceneView& InView)
+{
+	if (!bEnabled) return;
+
+	// The engine's sky terms stay on for translucency and fog. On opaque surfaces it applies a movable sky light in
+	// its reflection pass, which does not run under NPR, so RenderNPRSkyLight is their only sky. A stationary sky
+	// light is applied in the opaque deferred base pass instead (FScene::ShouldRenderSkylightInBasePass, cached with
+	// the base pass draw commands), whose shaders have the sky only with static lighting allowed or every shader
+	// permutation (ENABLE_SKY_LIGHT, BasePassRendering.cpp). There it would add to the NPR sky and light
+	// CustomData.rgb, the NPR shadow color, as subsurface color. Then View.SkyLightColor (the sky light color times
+	// SkylightScale) is made black, which removes every engine sky term. Forward shading has no GBuffer for the NPR
+	// passes, so the engine's sky stays. Runs before the view uniform buffer is set up.
+	static const TConsoleVariableData<int32>* CVarSupportAllShaderPermutations =
+		IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.SupportAllShaderPermutations"));
+	const FScene* Scene = InView.Family->Scene ? InView.Family->Scene->GetRenderScene() : nullptr;
+	if (Scene && Scene->bCachedShouldRenderSkylightInBasePass && !IsForwardShadingEnabled(Scene->GetShaderPlatform())
+		&& (IsStaticLightingAllowed() || CVarSupportAllShaderPermutations->GetValueOnRenderThread() != 0))
+	{
+		InView.SkylightScale = FLinearColor::Black;
+	}
 }
 
 //=============================================================================
@@ -200,7 +226,8 @@ void FNPRSceneViewExtension::PostRenderBasePassDeferred_RenderThread(
 		ShadowMaskTexture);
 
 	// NPR sky light + reflection. Runs last so SSR reflects the fully NPR-lit SceneColor. Sky terms are
-	// gated by the incoming flags: SkyLighting -> sky cubemap, GlobalIllumination -> sky SH diffuse ambient.
+	// gated by the show flags: SkyLighting -> sky cubemap, GlobalIllumination -> sky SH diffuse ambient.
+	const bool bSkyLightingEnabled = View.Family->EngineShowFlags.SkyLighting;
 	const bool bDiffuseAmbientEnabled = View.Family->EngineShowFlags.GlobalIllumination;
 	NPRLightRendering::RenderNPRSkyLight(
 		GraphBuilder,

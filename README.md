@@ -60,6 +60,16 @@ CSM filtering follows the engine's deferred shadow projection: the same PCF kern
 
 CSM lookups are moved along the surface normal by the smallest distance that keeps the PCF kernel behind the receiver. This removes the per-facet self-shadow stripes that curved meshes get at grazing light angles, where the engine's slope bias is clamped (or, for Nanite casters, absent). `r.NPR.Shadow.NormalOffsetScale` controls it (`0` = engine behaviour, `1` = default). See [Docs/CSM_Normal_Offset.md](Docs/CSM_Normal_Offset.md).
 
+## Sky Light
+
+The NPR sky/reflection pass replaces the engine's sky lighting on opaque surfaces: the engine applies a movable sky light to them in its reflection pass, which does not run under NPR. The `SkyLighting` show flag stays on, so the real-time sky capture runs and translucency, height fog, local fog volumes and volumetric fog keep the engine's sky terms. A stationary sky light (with `r.SupportStationarySkylight`) is applied in the opaque base pass instead, whose shaders have the sky only when static lighting is allowed (`r.AllowStaticLighting`) or `r.SupportAllShaderPermutations` is on. There it would light the NPR shadow color as subsurface color, so the view's `SkylightScale` is set to black, which removes every engine sky term, those of translucency and fog included: in such projects use a movable sky light. The pass reads the sky light's cubemap and SH and tints them as the engine's `View.SkyLightColor`, including the real-time capture's pre-exposure.
+
+NPR pixels get the sky SH as an ambient without a toon band or occlusion. `r.NPR.Sky.AmbientDirectionality` sets how much it depends on the normal: `0` (default) is the sky's mean irradiance for every normal, `1` the engine's per-normal sky diffuse. Other shading models get the engine's sky diffuse.
+
+NPR surfaces take no baked lighting. The engine's base pass adds lightmap and volumetric lightmap lighting (static lights, a static sky light, indirect bounce) to the scene color times the diffuse color plus the subsurface color, which on NPR surfaces is the NPR shadow color. The engine drops it under Lumen GI, which NPR turns off, and a view extension cannot drop it alone: its scale is the post-process indirect lighting intensity, which also scales reflection captures (UE 5.8). In a project with static lighting allowed, light NPR surfaces with movable lights and leave the lighting unbuilt (World Settings > Force No Precomputed Lighting).
+
+There is no screen-space ambient occlusion. The engine computes SSAO after the base pass, so it comes after the NPR passes, and only the engine's own lighting passes read it; the plugin turns it off (the view's AO intensity is set to 0). Sky diffuse and reflections on other shading models are occluded by the material's AO only.
+
 ## Reflections
 
 The engine's reflection pass does not run while NPR is on (it shares the deferred lighting gate), so the NPR sky/reflection pass is the view's only reflection pass. Reflection captures and the Sky Light cubemap reflect on every lit pixel, blurred by roughness and weighted by the environment BRDF, as in the engine's reflection environment; clear coat reflects in two layers.
@@ -72,6 +82,10 @@ Screen-space reflections are traced by the engine's SSR shader (`ScreenSpaceRefl
 - The trace follows the SSR quality: Low and Medium trace one mirror ray, High and Epic several rays on the GGX lobe. Each quality is a permutation of the sky pass. Pipeline states are precached for no SSR and for the qualities `r.SSR.Quality` allows.
 
 Hits read what the engine's SSR reads: the previous frame's SSR Input post-process output or its TSR/TAA history, reprojected by velocity. Without a history (temporal anti-aliasing off) they read a copy of the current frame's lit scene color from before the sky pass. Unlike the engine, `r.SSR.HalfResSceneColor` is not followed (the full-resolution history is read), and there is no SSR temporal pass: with TSR or TAA the engine has none either, while with temporal anti-aliasing off the engine adds one and the plugin's SSR stays noisy.
+
+## Translucency
+
+Translucency is lit by the engine. Its translucency lighting volume gets no direct light under NPR: the engine fills the volume as part of its deferred lighting, which NPR turns off, and allocates it inside its renderer, out of a view extension's reach (UE 5.8). So the volumetric lighting modes (`Volumetric NonDirectional`, `Volumetric Directional`, `Volumetric PerVertex NonDirectional`, `Volumetric PerVertex Directional`, `Surface TranslucencyVolume`) get only the sky light. Lit translucency uses `Surface ForwardShading`, which the engine lights per pixel from the forward light grid, with the directional light's CSM.
 
 ## Light Grid and Forward Light Data
 

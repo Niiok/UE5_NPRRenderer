@@ -276,8 +276,8 @@ END_SHADER_PARAMETER_STRUCT()
 
 //=============================================================================
 // FNPRSkyLightPS - NPR-dedicated sky light + reflection
-// Self-sources sky data (SH irradiance + convolved cubemap) from the SkyLight proxy
-// since the engine's SkyLighting show flag is off (engine GPU sky data is zeroed).
+// Sky data (SH irradiance + convolved cubemap) from the SkyLight proxy and the scene's sky capture; the
+// engine's sky terms on opaque surfaces do not run under NPR (FNPRSceneViewExtension::PreRenderView_RenderThread).
 // Diffuse: NPR toon ambient (NPRSkyDiffuse). Specular: the engine's reflection environment (SSR, captures, sky).
 //=============================================================================
 
@@ -299,6 +299,7 @@ class FNPRSkyLightPS : public FGlobalShader
 		// SH coefficients packed identically to View.SkyIrradianceEnvironmentMap (8 x float4).
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, NPRSkyIrradiance)
 		SHADER_PARAMETER(FVector3f, NPRSkyColor)
+		SHADER_PARAMETER(float, NPRSkyAmbientDirectionality)  // r.NPR.Sky.AmbientDirectionality
 		SHADER_PARAMETER(float, NPRSkyMaxMip)
 		SHADER_PARAMETER_RDG_TEXTURE(TextureCube, NPRSkyCubemap)
 		SHADER_PARAMETER_SAMPLER(SamplerState, NPRSkyCubemapSampler)
@@ -349,10 +350,6 @@ class FNPRSkyLightPS : public FGlobalShader
 		OutEnvironment.SetDefine(TEXT("NUM_CULLED_GRID_PRIMITIVE_TYPES"), 2);
 		// Sky reflection block is gated by ENABLE_SKY_LIGHT; without it the sky fallback compiles out.
 		OutEnvironment.SetDefine(TEXT("ENABLE_SKY_LIGHT"), 1);
-		// Static-lighting path on (engine default): enables ComputeMixingWeight, which normalizes capture
-		// reflections to GBuffer.IndirectIrradiance (the precomputed indirect from the lightmap/ILC). This is
-		// what keeps metal lit without a sky light. The shader passes the real IndirectIrradiance (not 0).
-		OutEnvironment.SetDefine(TEXT("ALLOW_STATIC_LIGHTING"), 1);
 		// As the engine's SSR and reflection passes: the trace and the reflection bend by the GBuffer anisotropy
 		OutEnvironment.SetDefine(TEXT("SUPPORTS_ANISOTROPIC_MATERIALS"), FDataDrivenShaderPlatformInfo::GetSupportsAnisotropicMaterials(Parameters.Platform));
 	}
@@ -404,8 +401,8 @@ namespace NPRLightRendering
 
 	// NPR sky light + reflection (ambient diffuse + metallic capture/sky/SSR reflection), additive to
 	// SceneColor. Always runs (captures/SSR are sky-light independent); the SKY terms are gated by:
-	//   bSkyLightingEnabled    - incoming SkyLighting flag -> sky cubemap (specular + diffuse source)
-	//   bDiffuseAmbientEnabled - incoming GlobalIllumination flag -> sky SH diffuse ambient (indirect)
+	//   bSkyLightingEnabled    - SkyLighting show flag -> sky cubemap (specular + diffuse source)
+	//   bDiffuseAmbientEnabled - GlobalIllumination show flag -> sky SH diffuse ambient (indirect)
 	void RenderNPRSkyLight(
 		FRDGBuilder& GraphBuilder,
 		const FScene* Scene,

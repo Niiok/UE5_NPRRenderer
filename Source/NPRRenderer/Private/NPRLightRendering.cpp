@@ -43,6 +43,16 @@ static TAutoConsoleVariable<float> CVarNPRShadowNormalOffsetScale(
 	TEXT(" 1: smallest offset that removes PCF self-shadowing (default)"),
 	ECVF_RenderThreadSafe);
 
+// Sky ambient of NPR pixels: scales the direction-dependent SH bands around their mean over the sphere.
+// See NPRGetSkySHAmbient in NPRSkyLightPixelShader.usf.
+static TAutoConsoleVariable<float> CVarNPRSkyAmbientDirectionality(
+	TEXT("r.NPR.Sky.AmbientDirectionality"),
+	0.0f,
+	TEXT("Direction dependence of the sky ambient on NPR pixels.\n")
+	TEXT(" 0: flat, the sky's mean irradiance for every normal (default)\n")
+	TEXT(" 1: per normal, as the engine's sky diffuse"),
+	ECVF_RenderThreadSafe);
+
 //=============================================================================
 // Shadow Quality Helper (same logic as engine's GetShadowQuality)
 //=============================================================================
@@ -747,14 +757,14 @@ void RenderNPRShadow(
 
 //=============================================================================
 // NPR Sky Light + Reflection
-// NPR-dedicated replacement for the engine's PBR sky pass. Sky data is self-sourced
-// from the SkyLight proxy (show-flag independent) since ShowFlags.SkyLighting is off.
+// NPR-dedicated replacement for the engine's PBR sky pass. Sky data is sourced from the SkyLight
+// proxy and the scene's sky capture, and tinted without the view's SkylightScale
+// (FNPRSceneViewExtension::PreRenderView_RenderThread).
 //=============================================================================
 
 //=============================================================================
-// Replicates the engine's (non-exported) SetupReflectionUniformParameters, but binds the sky cubemap +
-// reflection-capture array by data availability rather than the SkyLighting/ReflectionEnvironment show
-// flags. Feeds CompositeReflectionCapturesAndSkylightTWS in the sky/reflection shader.
+// Replicates the engine's (non-exported) SetupReflectionUniformParameters (IndirectLightRendering.cpp).
+// Feeds CompositeReflectionCapturesAndSkylightTWS in the sky/reflection shader.
 //=============================================================================
 
 static void NPRSetupReflectionUniformParameters(FRDGBuilder& GraphBuilder, const FViewInfo& View, FReflectionUniformParameters& OutParameters)
@@ -773,8 +783,7 @@ static void NPRSetupReflectionUniformParameters(FRDGBuilder& GraphBuilder, const
 	const FSkyLightSceneProxy* Sky = Scene ? Scene->SkyLight : nullptr;
 	const bool bRealTimeCaptureReady = Sky && Sky->bRealTimeCaptureEnabled && Scene->ConvolvedSkyRenderTargetReadyIndex >= 0;
 
-	// NPR: gate on data availability, NOT View.Family->EngineShowFlags.SkyLighting (forced false by NPR).
-	if (Sky && (Sky->ProcessedTexture || bRealTimeCaptureReady))
+	if (Sky && (Sky->ProcessedTexture || bRealTimeCaptureReady) && View.Family->EngineShowFlags.SkyLighting)
 	{
 		const FSkyLightSceneProxy& SkyLight = *Sky;
 
@@ -828,9 +837,9 @@ static void NPRSetupReflectionUniformParameters(FRDGBuilder& GraphBuilder, const
 	OutParameters.SkyLightBlendDestinationCubemapSampler = SkyLightBlendDestinationTextureResource->SamplerStateRHI;
 	OutParameters.SkyLightParameters = FVector4f(SkyMipCount - 1.0f, ApplySkyLightMask, bSkyLightIsDynamic ? 1.0f : 0.0f, BlendFraction);
 
-	// Reflection-capture cubemap array — gate on data availability (NOT the ReflectionEnvironment show flag).
 	FRHITexture* CubeArrayTexture = SupportsTextureCubeArray(View.FeatureLevel) ? GBlackCubeArrayTexture->TextureRHI : GBlackTextureCube->TextureRHI;
-	if (SupportsTextureCubeArray(View.FeatureLevel)
+	if (View.Family->EngineShowFlags.ReflectionEnvironment
+		&& SupportsTextureCubeArray(View.FeatureLevel)
 		&& Scene
 		&& Scene->ReflectionSceneData.CubemapArray.IsValid()
 		&& Scene->ReflectionSceneData.RegisteredReflectionCaptures.Num())
@@ -915,15 +924,23 @@ void RenderNPRSkyLight(
 	PassParameters->PS.NPRSkyCubemapSampler = TStaticSamplerState<SF_Trilinear>::GetRHI();
 	PassParameters->PS.NPRSkyMaxMip = SkyMaxMip;
 
-	// Sky tint reconstructed from the SkyLight component (LightColor * Intensity * SpecifiedCubemapColorScale).
-	// 0 when sky lighting is off (cube/SH are already zero, this just avoids tinting). Scales both the sky
-	// SH diffuse and the sky cubemap specular reflection.
+	// Sky tint: the engine's View.SkyLightColor (SceneRendering.cpp) without the view's SkylightScale, which
+	// the NPR view extension sets to black under a stationary sky light. A real-time capture stores its
+	// cubemap and SH pre-exposed, so the engine divides by the lighting pre-exposure; the view uniform buffer
+	// holds that value as RealTimeReflectionCapturePreExposure (EyeAdaptation::GetCachedLightingPreExposure
+	// is not exported). 0 when sky lighting is off. Scales both the sky SH diffuse and the sky cubemap reflection.
 	FLinearColor SkyColor = FLinearColor::Black;
-	if (bApplySky && Sky->LightComponent)
+	if (bApplySky)
 	{
-		SkyColor = Sky->LightComponent->GetLightColor() * Sky->LightComponent->Intensity * Sky->SpecifiedCubemapColorScale;
+		float SkyPreExposureInv = 1.0f;
+		if (Sky->bRealTimeCaptureEnabled)
+		{
+			SkyPreExposureInv = 1.0f / View.CachedViewUniformShaderParameters->RealTimeReflectionCapturePreExposure;
+		}
+		SkyColor = Sky->GetEffectiveLightColor() * SkyPreExposureInv;
 	}
 	PassParameters->PS.NPRSkyColor = FVector3f(SkyColor.R, SkyColor.G, SkyColor.B);
+	PassParameters->PS.NPRSkyAmbientDirectionality = FMath::Clamp(CVarNPRSkyAmbientDirectionality.GetValueOnRenderThread(), 0.0f, 1.0f);
 
 	// ---- SSR: the engine's ScreenSpaceReflections, bound as RenderScreenSpaceReflections (not exported) binds it ----
 	// SSR runs where the engine would trace it (DeferredLighting=false skips the engine's reflection pass, so
