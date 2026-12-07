@@ -17,7 +17,7 @@ The engine's `RenderLights()` pass does not run; the plugin renders each visible
 3. Renderable directional, point, spot, and rect lights are collected from the scene.
 4. An NPR deferred light pass runs for each light, additively accumulates direct lighting into `SceneColor`, and writes its lighting result to `ShadowMask`.
 5. `NPRShadowPixelShader` additively composites the NPR shadow color into `SceneColor` using the accumulated `ShadowMask`.
-6. An NPR sky/reflection pass handles the Sky Light, reflection captures, and SSR.
+6. An NPR sky/reflection pass handles the Sky Light, reflection captures, and SSR (see [Reflections](#reflections)).
 
 ## Direct Lighting
 
@@ -59,6 +59,19 @@ CSM filtering follows the engine's deferred shadow projection: the same PCF kern
 ### Normal Offset
 
 CSM lookups are moved along the surface normal by the smallest distance that keeps the PCF kernel behind the receiver. This removes the per-facet self-shadow stripes that curved meshes get at grazing light angles, where the engine's slope bias is clamped (or, for Nanite casters, absent). `r.NPR.Shadow.NormalOffsetScale` controls it (`0` = engine behaviour, `1` = default). See [Docs/CSM_Normal_Offset.md](Docs/CSM_Normal_Offset.md).
+
+## Reflections
+
+The engine's reflection pass does not run while NPR is on (it shares the deferred lighting gate), so the NPR sky/reflection pass is the view's only reflection pass. Reflection captures and the Sky Light cubemap reflect on every lit pixel, blurred by roughness and weighted by the environment BRDF, as in the engine's reflection environment; clear coat reflects in two layers.
+
+Screen-space reflections are traced by the engine's SSR shader (`ScreenSpaceReflections` in `SSRTReflections.usf`) inside the sky pass and blended over the captures and sky as the engine blends them, with the engine's SSR settings:
+
+- SSR runs only where the engine would trace it: the `ScreenSpaceReflections` show flag, a reflection method other than None (`r.ReflectionMethod`), `r.SSR.Quality` above 0, and a post-process SSR intensity of at least 1.
+- Only surfaces smoother than the post-process **Max Roughness** reflect the scene: fully up to half of it, fading to nothing at it. Below SSR quality High (the lower of the post-process SSR quality and `r.SSR.Quality`) both points are halved. At the defaults (quality Medium, Max Roughness 0.6), roughness up to 0.15 reflects fully and 0.3 or more does not reflect the scene. Clear coat uses its top layer's roughness.
+- The post-process **SSR Intensity** scales the reflection.
+- The trace follows the SSR quality: Low and Medium trace one mirror ray, High and Epic several rays on the GGX lobe. Each quality is a permutation of the sky pass. Pipeline states are precached for no SSR and for the qualities `r.SSR.Quality` allows.
+
+Hits read what the engine's SSR reads: the previous frame's SSR Input post-process output or its TSR/TAA history, reprojected by velocity. Without a history (temporal anti-aliasing off) they read a copy of the current frame's lit scene color from before the sky pass. Unlike the engine, `r.SSR.HalfResSceneColor` is not followed (the full-resolution history is read), and there is no SSR temporal pass: with TSR or TAA the engine has none either, while with temporal anti-aliasing off the engine adds one and the plugin's SSR stays noisy.
 
 ## Light Grid and Forward Light Data
 

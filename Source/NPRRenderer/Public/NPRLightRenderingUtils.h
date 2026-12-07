@@ -12,6 +12,7 @@
 #include "SceneRendering.h"
 #include "LightSceneInfo.h"
 #include "ShadowRendering.h"  // For FProjectedShadowInfo
+#include "ScreenSpaceRayTracing.h"  // For ESSRQuality
 
 //=============================================================================
 // NPR_CSM_BLEND_CASCADES: the engine's cascade fade regions (FShadowCascadeSettings::FadePlane*):
@@ -185,6 +186,18 @@ namespace NPRLightRenderingUtils
 	// Replicate CalculateLightNearFarDepthFromBounds (static in LightRendering.cpp): device depth range of
 	// the light's bounding sphere along the view direction
 	void CalculateLightNearFarDepthFromBounds(const FViewInfo& View, const FSphere& LightBounds, float& NearDepth, float& FarDepth);
+
+	// Replicate ScreenSpaceRayTracing::ShouldRenderScreenSpaceReflections (not exported): the engine's choice of
+	// SSR for the view (show flag, reflection method, r.SSR.Quality, post process SSR intensity)
+	bool ShouldRenderScreenSpaceReflections(const FViewInfo& View);
+
+	// Replicate ScreenSpaceRayTracing::GetSSRQualityForView (not exported): r.SSR.Quality capped by the
+	// post-process SSR quality, Low..Epic
+	ESSRQuality GetScreenSpaceReflectionQuality(const FViewInfo& View);
+
+	// Replicate the engine's SSRParams (ScreenSpaceRayTracing::ComputeSSRParams, not exported) for the view's SSR
+	// quality: x = intensity (0..1), y = roughness mask scale
+	FVector4f GetScreenSpaceReflectionParams(const FViewInfo& View, ESSRQuality SSRQuality);
 }
 
 //=============================================================================

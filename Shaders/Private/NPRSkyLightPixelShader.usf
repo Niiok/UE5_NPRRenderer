@@ -1,10 +1,10 @@
 // NPR Sky Light + Reflection Pixel Shader (fullscreen, additive to SceneColor).
-// Supplies the metallic environment reflection + NPR toon sky ambient, replacing the engine's own
-// deferred reflection/sky pass (which the NPR renderer disables).
+// Supplies the environment reflection + NPR toon sky ambient, replacing the engine's own deferred reflection/sky
+// pass (which the NPR renderer disables).
 //
 //   Diffuse  : NPRSkyDiffuse (inlined) — NPR toon ambient from sky SH irradiance.
-//   Specular : reflection captures + sky via the engine compositor (CompositeReflectionCapturesAndSkylightTWS),
-//              with screen-space reflection (engine HZB RayCast) blended on top where it hits.
+//   Specular : the engine's reflection environment (captures + sky via CompositeReflectionCapturesAndSkylightTWS),
+//              with the engine's screen-space reflection (ScreenSpaceReflections) as its reflection input.
 //
 // Sky data is bound in C++ (RenderNPRSkyLight): real-time capture or baked SkyLight proxy, or a black
 // dummy when the scene has no sky light (captures/SSR still render).
@@ -13,9 +13,7 @@
 #include "/Engine/Private/DeferredShadingCommon.ush"
 #include "/Engine/Private/BRDF.ush"
 #include "/Engine/Private/ShadingEnergyConservation.ush"
-// Engine HZB screen-space ray-cast (self-includes Common.ush; defines its own macros). Reused
-// wholesale for the SSR march — RayCast() returns the on-screen hit UV in buffer-UV space.
-#include "/Engine/Private/SSRT/SSRTRayCast.ush"
+#include "/Engine/Private/ClearCoatCommon.ush"
 // Reflection environment: capture culling grid + the capture/sky compositor. Reads ForwardLightStruct /
 // ReflectionStruct / ReflectionCaptureSM5 (bound via wrappers in C++); defines set in ModifyCompilationEnvironment.
 #include "/Engine/Private/LightGridCommon.ush"
@@ -23,6 +21,15 @@
 #include "/Engine/Private/ReflectionEnvironmentComposite.ush"
 
 #include "/Plugin/NPRRenderer/Public/NPREncoding.ush"
+
+// The engine's SSR (SSRTReflections.usf ScreenSpaceReflections) at the view's SSR quality, NPR_SSR_QUALITY 1..4 =
+// Low..Epic; 0 when the engine would not trace SSR for the view -> captures + sky only. RenderNPRSkyLight binds its
+// inputs as the engine's SSR pass binds them.
+#if NPR_SSR_QUALITY > 0
+    #define SSR_QUALITY NPR_SSR_QUALITY
+    #define SSR_OUTPUT_FOR_DENOISER 0
+    #include "/Engine/Private/SSRT/SSRTReflections.usf"
+#endif
 
 //=============================================================================
 // Sky data (bound from FSkyLightSceneProxy by RenderNPRSkyLight)
@@ -42,23 +49,94 @@ float NPRSkyMaxMip;
 TextureCube NPRSkyCubemap;
 SamplerState NPRSkyCubemapSampler;
 
-// SSR: HZB (furthest-depth) for the engine ray-cast, the lit SceneColor copy to read hit color,
-// the HZB UV factor, and an enable flag (0 when HZB is unavailable -> sky-only fallback).
-Texture2D NPRHZBTexture;
-SamplerState NPRHZBSampler;
-float4 NPRHZBUvFactorAndInvFactor;
-Texture2D NPRSceneColorCopy;
-SamplerState NPRSceneColorSampler;
-int NPRSSREnabled;
+//=============================================================================
+// Reflection environment: the engine's ReflectionEnvironmentPixelShader.usf ReflectionEnvironment and GatherRadiance,
+// replicated because they read the SSR from the engine pass's texture and that file also declares the engine pass's
+// own inputs and entry point. The engine's ScreenSpaceReflections is the reflection input, and the NPR sky is the
+// captures' fallback in place of the engine sky (its GetSkyLightReflection scales by View.SkyLightColor, which NPR
+// zeroes). Clear coat layers combine with ClearCoatLayerCombine as the engine's Lumen composite does (under
+// r.Material.EnergyConservation the engine's SSR composite weights them by the energy terms instead). No clear coat
+// bottom normal or distance field AO.
+//=============================================================================
 
-// Mobile-style cheap SSR: fewer HZB march steps than desktop (MobileSSR uses 8–12 vs 24–64).
-#define NPR_SSR_NUM_STEPS 12
-
-// Specular occlusion — copied from ReflectionEnvironmentShared.ush:GetSpecularOcclusion
-// (avoids pulling the ReflectionStruct dependency of that header).
-half NPRGetSpecularOcclusion(half NoV, half RoughnessSq, half AO)
+// Pre-exposed captures from the light grid, then the NPR sky where they leave room (the compositor's
+// ExtraIndirectSpecular)
+float3 NPRGatherRadiance(float CompositeAlpha, float3 TranslatedWorldPos, float3 R, float Roughness,
+    float IndirectIrradiance, FCulledReflectionCapturesGridHeader CaptureGridHeader)
 {
-    return saturate(pow(NoV + AO, RoughnessSq) - 1 + AO);
+    const float3 SkyReflection = NPRSkyCubemap.SampleLevel(NPRSkyCubemapSampler, R,
+        ComputeReflectionCaptureMipFromRoughness(Roughness, NPRSkyMaxMip)).rgb * NPRSkyColor;
+    return View.PreExposure * CompositeReflectionCapturesAndSkylightTWS(
+        CompositeAlpha, TranslatedWorldPos, R, Roughness, IndirectIrradiance,
+        1.0f /*IndirectSpecularOcclusion*/, SkyReflection /*ExtraIndirectSpecular*/,
+        CaptureGridHeader.NumReflectionCaptures, CaptureGridHeader.DataStartIndex, 0 /*SingleCaptureIndex*/,
+        false /*bCompositeSkylight*/);
+}
+
+// Pre-exposed specular reflection. SpecularColor: clear coat remapped (RemapClearCoatDiffuseAndSpecularColor).
+// SkyIrradiance: the sky light's diffuse irradiance at the normal.
+float3 NPRReflectionEnvironment(FGBufferData GBuffer, float3 SpecularColor, float AmbientOcclusion, float2 SvPositionXY,
+    float3 TranslatedWorldPos, float3 V, float3 SkyIrradiance)
+{
+    // The captures' mixing reference (ComputeMixingWeight): the lightmap/ILC indirect, plus the dynamic sky light's
+    // diffuse as GetDynamicSkyIndirectIrradiance adds it
+    float IndirectIrradiance = GBuffer.IndirectIrradiance;
+    if (ReflectionStruct.SkyLightParameters.y > 0 && ReflectionStruct.SkyLightParameters.z > 0)
+    {
+        IndirectIrradiance += Luminance(SkyIrradiance);
+    }
+
+    const float3 TopLayerN = GBuffer.WorldNormal;
+    float3 N = TopLayerN;
+#if SUPPORTS_ANISOTROPIC_MATERIALS
+    ModifyGGXAnisotropicNormalRoughness(GBuffer.WorldTangent, GBuffer.Anisotropy, GBuffer.Roughness, N, V);
+#endif
+    const float NoV = saturate(dot(N, V));
+    // Point lobe in off-specular peak direction
+    const float3 R = GetOffSpecularPeakReflectionDir(N, reflect(-V, N), GBuffer.Roughness);
+
+    // CompositeReflections: the SSR (premultiplied) over the part its hits leave to the captures and sky, which the
+    // specular occlusion darkens. Clear coat takes the SSR on its top layer.
+    float4 SSR = 0;
+#if NPR_SSR_QUALITY > 0
+    ScreenSpaceReflections(float4(SvPositionXY, 0, 1), SSR);
+#endif
+    const bool bClearCoat = GBuffer.ShadingModelID == SHADINGMODELID_CLEAR_COAT;
+    float4 Color = float4(SSR.rgb, 1 - SSR.a);
+    if (bClearCoat)
+    {
+        Color = lerp(Color, float4(0, 0, 0, 1), GBuffer.CustomData.x);
+    }
+    const float SpecularOcclusion = GetSpecularOcclusion(NoV, GBuffer.Roughness * GBuffer.Roughness,
+        GBuffer.GBufferAO * AmbientOcclusion);
+    Color.a *= SpecularOcclusion;
+
+    // The reflection, or the clear coat's bottom layer
+    const uint GridIndex = ComputeLightGridCellIndex(uint2(SvPositionXY - View.ViewRectMin.xy), GBuffer.Depth, 0);
+    const FCulledReflectionCapturesGridHeader CaptureGridHeader = GetCulledReflectionCapturesGridHeader(GridIndex);
+    Color.rgb += NPRGatherRadiance(Color.a, TranslatedWorldPos, R, GBuffer.Roughness, IndirectIrradiance,
+        CaptureGridHeader);
+
+    float3 Reflection;
+    BRANCH
+    if (bClearCoat)
+    {
+        // Top layer: the SSR, then captures and sky at the coat roughness along the normal without anisotropy
+        const float3 TopLayer = SSR.rgb + NPRGatherRadiance((1 - SSR.a) * SpecularOcclusion, TranslatedWorldPos,
+            reflect(-V, TopLayerN), GBuffer.CustomData.y, IndirectIrradiance, CaptureGridHeader);
+        Reflection = ClearCoatLayerCombine(GBuffer, saturate(dot(TopLayerN, V)), TopLayer, Color.rgb, SpecularColor);
+    }
+    else
+    {
+#if USE_ENERGY_CONSERVATION
+        Reflection = Color.rgb * ComputeGGXSpecEnergyTerms(GBuffer.Roughness, NoV, SpecularColor).E;
+#else
+        Reflection = Color.rgb * EnvBRDF(SpecularColor, GBuffer.Roughness, NoV);
+#endif
+    }
+
+    // Transform NaNs to black, transform negative colors to black.
+    return -min(-Reflection, 0.0);
 }
 
 //=============================================================================
@@ -88,17 +166,6 @@ float3 NPRGetSkySHDiffuse(float3 Normal)
 }
 
 //=============================================================================
-// Roughness -> cubemap mip — replicated from ReflectionEnvironmentShared.ush
-// (REFLECTION_CAPTURE_ROUGHEST_MIP = 1, REFLECTION_CAPTURE_ROUGHNESS_MIP_SCALE = 1.2)
-//=============================================================================
-
-float NPRComputeReflectionMip(float Roughness, float CubemapMaxMip)
-{
-    float LevelFrom1x1 = 1.0 - 1.2 * log2(max(Roughness, 0.001));
-    return CubemapMaxMip - 1.0 - LevelFrom1x1;
-}
-
-//=============================================================================
 // NPR Sky Diffuse (ambient) — no NoL toon band (sky has no direction L). Occlusion is AmbientOcclusion
 // floored by shadowBrightness (GBuffer.Specular, the same NPR param the direct path uses) for tonal
 // consistency. skyIrradiance is the per-normal sky SH already multiplied by SkyColor.
@@ -116,9 +183,11 @@ float3 NPRSkyDiffuse(FGBufferData GBuffer, float3 skyIrradiance, float AmbientOc
 // with the default settings (no DFAO sky shadowing, OcclusionCombineMode = min, no occlusion tint),
 // using our bound sky SH / tint instead of View.SkyIrradianceEnvironmentMap / View.SkyLightColor.
 // Hair env lighting and clear coat bottom normal are not replicated (evaluated as plain diffuse).
+// DiffuseColor: clear coat remapped (RemapClearCoatDiffuseAndSpecularColor). SkyIrradiance: as NPRReflectionEnvironment.
 //=============================================================================
 
-float3 NPRSkyDiffusePBR(FGBufferData GBuffer, float NoV, float AmbientOcclusion)
+float3 NPRSkyDiffusePBR(FGBufferData GBuffer, float3 DiffuseColor, float3 SkyIrradiance, float NoV,
+    float AmbientOcclusion)
 {
     const float3 N = GBuffer.WorldNormal;
     const float SkyVisibility = min(GBuffer.GBufferAO, AmbientOcclusion);
@@ -126,7 +195,6 @@ float3 NPRSkyDiffusePBR(FGBufferData GBuffer, float NoV, float AmbientOcclusion)
     const FBxDFEnergyTerms EnergyTerms = ComputeGGXSpecEnergyTerms(GBuffer.Roughness, NoV, GBuffer.SpecularColor);
     const float3 DiffuseWeight = ComputeEnergyPreservation(EnergyTerms);
 
-    float3 DiffuseColor = GBuffer.DiffuseColor;
     float3 Lighting = 0;
 
     BRANCH
@@ -147,8 +215,7 @@ float3 NPRSkyDiffusePBR(FGBufferData GBuffer, float NoV, float AmbientOcclusion)
         DiffuseColor += ExtractSubsurfaceColor(GBuffer) * GBuffer.CustomData.a;
     }
 
-    float3 DiffuseLookup = NPRGetSkySHDiffuse(N) * NPRSkyColor;
-    Lighting += SkyVisibility * DiffuseLookup * DiffuseColor * DiffuseWeight;
+    Lighting += SkyVisibility * SkyIrradiance * DiffuseColor * DiffuseWeight;
     return Lighting;
 }
 
@@ -176,96 +243,35 @@ void MainPS(
     BRANCH
     if (GBuffer.ShadingModelID > 0)
     {
-        float3 N = GBuffer.WorldNormal;
-        float3 CameraToPixel = normalize(ScreenVector);
-        float3 V = -CameraToPixel;
-        float  NoV = saturate(dot(N, V));
+        float3 V = -normalize(ScreenVector);
+        float NoV = saturate(dot(GBuffer.WorldNormal, V));
+        float3 TranslatedWorldPos = ScreenVector * GBuffer.Depth + GetTranslatedWorldCameraPosFromView(SvPosition.xy);
+        const float3 SkyIrradiance = NPRGetSkySHDiffuse(GBuffer.WorldNormal) * NPRSkyColor;
+        // The engine's sky pass lights clear coat with these colors
+        float3 DiffuseColor = GBuffer.DiffuseColor;
+        float3 SpecularColor = GBuffer.SpecularColor;
+        RemapClearCoatDiffuseAndSpecularColor(GBuffer, NoV, DiffuseColor, SpecularColor);
 
-        //=====================================================================
-        // Diffuse ambient (NPR toon-styled, reuses NPRBxDF params)
-        //=====================================================================
-        // Per shading model: NPR pixels get the toon ambient (no subsurface color added, CustomData.rgb is
-        // the NPR shadow color); other models get the engine-equivalent PBR sky diffuse.
+        // Diffuse ambient per shading model: NPR pixels get the toon ambient (no subsurface color added,
+        // CustomData.rgb is the NPR shadow color); other models get the engine-equivalent PBR sky diffuse.
         float3 Diffuse;
         BRANCH
         if (IsNPRShadingModel(GBuffer.ShadingModelID))
         {
-            float3 SkyIrradiance = NPRGetSkySHDiffuse(N) * NPRSkyColor;
             Diffuse = NPRSkyDiffuse(GBuffer, SkyIrradiance, ScreenSpaceData.AmbientOcclusion);
         }
         else
         {
-            Diffuse = NPRSkyDiffusePBR(GBuffer, NoV, ScreenSpaceData.AmbientOcclusion);
+            Diffuse = NPRSkyDiffusePBR(GBuffer, DiffuseColor, SkyIrradiance, NoV, ScreenSpaceData.AmbientOcclusion);
         }
+        OutColor.rgb = Diffuse * View.PreExposure;
 
-        //=====================================================================
-        // Specular reflection (metallic). Layered like the engine/mobile reflection stack:
-        //   base = reflection captures + sky (CompositeReflectionCapturesAndSkylightTWS, roughness
-        //          mip blur built in) -> SSR (on-screen scene) blended on top where it hits.
-        //=====================================================================
-        float3 R = reflect(CameraToPixel, N);
-        float SceneDepth = GBuffer.Depth;
-        float3 TranslatedWorldPos = ScreenVector * SceneDepth + GetTranslatedWorldCameraPosFromView(SvPosition.xy);
-
-        // Sky reflection fallback from OUR sky cubemap/tint. Not the compositor's built-in sky: its
-        // GetSkyLightReflection scales by View.SkyLightColor which NPR zeroes. Passed as ExtraIndirectSpecular,
-        // which the compositor adds where captures don't cover (rgb += leftoverAlpha * ExtraIndirectSpecular).
-        float SkyMip = NPRComputeReflectionMip(GBuffer.Roughness, NPRSkyMaxMip);
-        float3 SkyReflection = NPRSkyCubemap.SampleLevel(NPRSkyCubemapSampler, R, SkyMip).rgb * NPRSkyColor;
-
-        // Base IBL: placed reflection captures (parallax box/sphere, size-blended) over our sky fallback.
-        // Reuses the engine compositor wholesale for captures — they fill what SSR can't see (off-screen).
-        uint EyeIndex = 0;
-        uint GridIndex = ComputeLightGridCellIndex(uint2(SvPosition.xy - View.ViewRectMin.xy), SceneDepth, EyeIndex);
-        FCulledReflectionCapturesGridHeader CaptureGridHeader = GetCulledReflectionCapturesGridHeader(GridIndex);
-        // Engine grid path (matches ReflectionEnvironmentPixelShader.usf).
-        float3 SpecularIBL = CompositeReflectionCapturesAndSkylightTWS(
-            1.0f, TranslatedWorldPos, R, GBuffer.Roughness,
-            GBuffer.IndirectIrradiance /*from lightmap/ILC: ComputeMixingWeight normalizes captures to it (engine ReflectionEnvironmentPixelShader:136)*/,
-            1.0f /*IndirectSpecularOcclusion*/, SkyReflection /*ExtraIndirectSpecular = our sky*/,
-            CaptureGridHeader.NumReflectionCaptures, CaptureGridHeader.DataStartIndex,
-            0 /*SingleCaptureIndex*/, false /*bCompositeSkylight: false, sky supplied via ExtraIndirectSpecular*/);
-
-        // SSR: trace the reflection ray against the HZB (engine RayCast, cheap step count); on hit,
-        // read the lit scene color and blend over the IBL with a soft mobile-style fade (roughness +
-        // screen-edge vignette) so the SSR↔capture transition is smooth instead of a hard cutoff.
-        float SSRAlpha = 0.0;
+        // Specular reflection, as the engine's sky pass: none on hair
         BRANCH
-        if (NPRSSREnabled != 0)
+        if (GBuffer.ShadingModelID != SHADINGMODELID_HAIR)
         {
-            float StepOffset = InterleavedGradientNoise(SvPosition.xy, View.StateFrameIndexMod8);
-            float3 HitUVz;
-            float Level;
-            bool bSSRHit = RayCast(
-                NPRHZBTexture, NPRHZBSampler,
-                TranslatedWorldPos, R,
-                GBuffer.Roughness, SceneDepth,
-                NPR_SSR_NUM_STEPS, StepOffset,
-                NPRHZBUvFactorAndInvFactor, false,
-                HitUVz, Level);
-            if (bSSRHit)
-            {
-                // Sample the scene-color mip chain at the level RayCast accumulated (8/NumSteps*Roughness per
-                // step → blur grows with roughness and ray distance, the engine's cone behavior). Level starts
-                // at 1.0, so subtract 1 to keep a mirror surface (roughness 0) on the sharp mip 0. Clamp to the
-                // top mip. Matches engine SSGI (SSRTDiffuseIndirect.usf:488 samples reduced color at Level).
-                float ColorMip = clamp(Level - 1.0, 0.0, 4.0);
-                float3 SSRColor = NPRSceneColorCopy.SampleLevel(NPRSceneColorSampler, HitUVz.xy, ColorMip).rgb;
-                // Roughness fade: SSR only meaningful on smooth surfaces (fades out 0.4 -> 0.8).
-                float RoughnessFade = saturate(1.0 - (GBuffer.Roughness - 0.4) * 2.5);
-                // Screen-edge vignette from the hit UV (hide ray-march boundary artifacts).
-                float2 Edge = smoothstep(0.0, 0.1, HitUVz.xy) * smoothstep(0.0, 0.1, 1.0 - HitUVz.xy);
-                SSRAlpha = saturate(RoughnessFade * Edge.x * Edge.y);
-                SpecularIBL = lerp(SpecularIBL, SSRColor, SSRAlpha);
-            }
+            OutColor.rgb += NPRReflectionEnvironment(GBuffer, SpecularColor, ScreenSpaceData.AmbientOcclusion,
+                SvPosition.xy, TranslatedWorldPos, V, SkyIrradiance);
         }
-
-        float AO = GBuffer.GBufferAO * ScreenSpaceData.AmbientOcclusion;
-        float RoughnessSq = GBuffer.Roughness * GBuffer.Roughness;
-        float3 Specular = SpecularIBL
-            * EnvBRDFApprox(GBuffer.SpecularColor, GBuffer.Roughness, NoV)
-            * NPRGetSpecularOcclusion(NoV, RoughnessSq, AO);
-
-        OutColor.rgb = (Diffuse + Specular) * View.PreExposure;
     }
 }

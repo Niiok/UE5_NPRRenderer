@@ -458,6 +458,78 @@ bool NPRLightRenderingUtils::UseDepthBoundsTest()
 	return GSupportsDepthBoundsTest && GNPRAllowDepthBoundsTest != 0;
 }
 
+// r.SSR.Quality (TAutoConsoleVariable in ScreenSpaceRayTracing.cpp), read on the render thread as the engine does
+static int32 GetSSRQualityCVar()
+{
+	static const TConsoleVariableData<int32>* CVarSSRQuality = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.SSR.Quality"));
+	return CVarSSRQuality ? CVarSSRQuality->GetValueOnRenderThread() : 0;
+}
+
+bool NPRLightRenderingUtils::ShouldRenderScreenSpaceReflections(const FViewInfo& View)
+{
+	// Engine HasRayTracedOverlay: path tracing replaces the raster image (its ray tracing debug overlay test is private)
+	const bool bRayTracedOverlay = !View.Family->Views.IsEmpty()
+		&& IsRayTracingEnabled(View.Family->Views[0]->GetShaderPlatform())
+		&& View.Family->EngineShowFlags.PathTracing;
+
+	if (!View.Family->EngineShowFlags.ScreenSpaceReflections
+		// Other reflection methods fall back to SSR, as in the engine
+		|| View.FinalPostProcessSettings.ReflectionMethod == EReflectionMethod::None
+		|| bRayTracedOverlay
+		|| View.bIsReflectionCapture)
+	{
+		return false;
+	}
+
+	// No view state (e.g. thumbnails): no history, the engine skips SSR
+	if (!View.State)
+	{
+		return false;
+	}
+
+	if (GetSSRQualityCVar() <= 0)
+	{
+		return false;
+	}
+
+	// The engine's forward-shading test is not needed: this pass runs only from the deferred base pass hook
+	return View.FinalPostProcessSettings.ScreenSpaceReflectionIntensity >= 1.0f;
+}
+
+ESSRQuality NPRLightRenderingUtils::GetScreenSpaceReflectionQuality(const FViewInfo& View)
+{
+	// VisualizeSSR is not drawn here
+	const int32 SSRQualityCVar = FMath::Clamp(GetSSRQualityCVar(), 0, int32(ESSRQuality::MAX) - 1);
+	const float PostProcessQuality = View.FinalPostProcessSettings.ScreenSpaceReflectionQuality;
+	if (PostProcessQuality >= 80.0f && SSRQualityCVar >= 4)
+	{
+		return ESSRQuality::Epic;
+	}
+	if (PostProcessQuality >= 60.0f && SSRQualityCVar >= 3)
+	{
+		return ESSRQuality::High;
+	}
+	if (PostProcessQuality >= 40.0f && SSRQualityCVar >= 2)
+	{
+		return ESSRQuality::Medium;
+	}
+	return ESSRQuality::Low;
+}
+
+FVector4f NPRLightRenderingUtils::GetScreenSpaceReflectionParams(const FViewInfo& View, ESSRQuality SSRQuality)
+{
+	// ComputeRoughnessMaskScale: fade(Roughness) = Roughness * Scale + 2 is 1 at MaxRoughness / 2 and 0 at
+	// MaxRoughness; below High quality the range is halved
+	const float MaxRoughness = FMath::Clamp(View.FinalPostProcessSettings.ScreenSpaceReflectionMaxRoughness, 0.01f, 1.0f);
+	const float RoughnessMaskScale = -2.0f / MaxRoughness * (SSRQuality < ESSRQuality::High ? 2.0f : 1.0f);
+
+	// ComputeSSRParams.r
+	const float Intensity = FMath::Clamp(View.FinalPostProcessSettings.ScreenSpaceReflectionIntensity * 0.01f, 0.0f, 1.0f);
+
+	// .b (stencil discard) and .a (frame random) are not read by ScreenSpaceReflections
+	return FVector4f(Intensity, RoughnessMaskScale, 0.0f, 0.0f);
+}
+
 void NPRLightRenderingUtils::CalculateLightNearFarDepthFromBounds(const FViewInfo& View, const FSphere& LightBounds, float& NearDepth, float& FarDepth)
 {
 	const FMatrix ViewProjection = View.ViewMatrices.GetWorldToClip();

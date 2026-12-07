@@ -11,6 +11,8 @@
 #include "RenderGraph.h"
 #include "SceneRendering.h"
 #include "ShadowRendering.h"  // For FProjectedShadowInfo
+#include "SceneTextureParameters.h"
+#include "HZB.h"
 
 #include "DeferredLightUniformWrapper.h"
 #include "ForwardLightUniformWrapper.h"
@@ -276,13 +278,18 @@ END_SHADER_PARAMETER_STRUCT()
 // FNPRSkyLightPS - NPR-dedicated sky light + reflection
 // Self-sources sky data (SH irradiance + convolved cubemap) from the SkyLight proxy
 // since the engine's SkyLighting show flag is off (engine GPU sky data is zeroed).
-// Diffuse: NPR toon ambient (NPRSkyDiffuse). Specular: sky cubemap IBL (metallic reflection).
+// Diffuse: NPR toon ambient (NPRSkyDiffuse). Specular: the engine's reflection environment (SSR, captures, sky).
 //=============================================================================
 
 class FNPRSkyLightPS : public FGlobalShader
 {
 	DECLARE_GLOBAL_SHADER(FNPRSkyLightPS);
 	SHADER_USE_PARAMETER_STRUCT(FNPRSkyLightPS, FGlobalShader);
+
+	// SSR trace of the view's engine SSR quality (the engine's SSR_QUALITY): 0 = no SSR, 1..4 = ESSRQuality
+	// Low..Epic
+	class FSSRQualityDim : SHADER_PERMUTATION_RANGE_INT("NPR_SSR_QUALITY", 0, 5);
+	using FPermutationDomain = TShaderPermutationDomain<FSSRQualityDim>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
@@ -296,13 +303,18 @@ class FNPRSkyLightPS : public FGlobalShader
 		SHADER_PARAMETER_RDG_TEXTURE(TextureCube, NPRSkyCubemap)
 		SHADER_PARAMETER_SAMPLER(SamplerState, NPRSkyCubemapSampler)
 
-		// SSR (screen-space scene reflection via engine RayCast). HZB + lit SceneColor copy.
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, NPRHZBTexture)
-		SHADER_PARAMETER_SAMPLER(SamplerState, NPRHZBSampler)
-		SHADER_PARAMETER(FVector4f, NPRHZBUvFactorAndInvFactor)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, NPRSceneColorCopy)
-		SHADER_PARAMETER_SAMPLER(SamplerState, NPRSceneColorSampler)
-		SHADER_PARAMETER(int32, NPRSSREnabled)
+		// The engine SSR pass's inputs (FSSRCommonParameters + FSSRPassCommonParameters in ScreenSpaceRayTracing.cpp)
+		SHADER_PARAMETER(FVector4f, SSRParams)
+		SHADER_PARAMETER_STRUCT_INCLUDE(FSceneTextureParameters, SSRSceneTextures)
+		SHADER_PARAMETER(FVector4f, PrevScreenPositionScaleBias)
+		SHADER_PARAMETER(float, PrevSceneColorPreExposureCorrection)
+		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D, SceneColor)
+		SHADER_PARAMETER_SAMPLER(SamplerState, SceneColorSampler)
+		SHADER_PARAMETER_STRUCT_INCLUDE(FHZBParameters, HZBParameters)
+
+		// The engine's EnvBRDF lookup table (BRDF.ush)
+		SHADER_PARAMETER_TEXTURE(Texture2D, PreIntegratedGF)
+		SHADER_PARAMETER_SAMPLER(SamplerState, PreIntegratedGFSampler)
 
 		// Reflection environment (captures + sky). Bound via wrappers since the engine UB metadata
 		// isn't RENDERER_API-exported. ForwardLightStruct carries the per-tile reflection-capture
@@ -319,6 +331,10 @@ class FNPRSkyLightPS : public FGlobalShader
 	{
 		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
 	}
+
+	// Precached: no SSR and the SSR qualities r.SSR.Quality allows (the post-process SSR quality can lower it per
+	// view). Higher qualities compile their pipeline state when first used.
+	static EShaderPermutationPrecacheRequest ShouldPrecachePermutation(const FGlobalShaderPermutationParameters& Parameters);
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
 	{
@@ -337,6 +353,8 @@ class FNPRSkyLightPS : public FGlobalShader
 		// reflections to GBuffer.IndirectIrradiance (the precomputed indirect from the lightmap/ILC). This is
 		// what keeps metal lit without a sky light. The shader passes the real IndirectIrradiance (not 0).
 		OutEnvironment.SetDefine(TEXT("ALLOW_STATIC_LIGHTING"), 1);
+		// As the engine's SSR and reflection passes: the trace and the reflection bend by the GBuffer anisotropy
+		OutEnvironment.SetDefine(TEXT("SUPPORTS_ANISOTROPIC_MATERIALS"), FDataDrivenShaderPlatformInfo::GetSupportsAnisotropicMaterials(Parameters.Platform));
 	}
 };
 

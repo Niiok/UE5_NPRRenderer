@@ -11,7 +11,6 @@
 #include "SceneRenderTargetParameters.h"
 #include "PixelShaderUtils.h"
 #include "RenderGraphUtils.h"
-#include "GenerateMips.h"  // For FGenerateMips::Execute (SSR scene-color mip chain)
 #include "PipelineStateCache.h"
 #include "CommonRenderResources.h"
 #include "LightSceneInfo.h"
@@ -70,6 +69,20 @@ EShaderPermutationPrecacheRequest FNPRDeferredLightPS::ShouldPrecachePermutation
 
 	if (PermutationVector.Get<FShadowTypeDim>() != ENPRShadowType::None
 		&& PermutationVector.Get<FShadowQualityDim>() != (int32)GetNPRShadowQuality())
+	{
+		return EShaderPermutationPrecacheRequest::NotPrecached;
+	}
+
+	return FGlobalShader::ShouldPrecachePermutation(Parameters);
+}
+
+EShaderPermutationPrecacheRequest FNPRSkyLightPS::ShouldPrecachePermutation(const FGlobalShaderPermutationParameters& Parameters)
+{
+	const FPermutationDomain PermutationVector(Parameters.PermutationId);
+
+	static IConsoleVariable* CVarSSRQuality = IConsoleManager::Get().FindConsoleVariable(TEXT("r.SSR.Quality"));
+	const int32 MaxSSRQuality = CVarSSRQuality ? FMath::Clamp(CVarSSRQuality->GetInt(), 0, int32(ESSRQuality::MAX) - 1) : 0;
+	if (PermutationVector.Get<FSSRQualityDim>() > MaxSSRQuality)
 	{
 		return EShaderPermutationPrecacheRequest::NotPrecached;
 	}
@@ -912,43 +925,86 @@ void RenderNPRSkyLight(
 	}
 	PassParameters->PS.NPRSkyColor = FVector3f(SkyColor.R, SkyColor.G, SkyColor.B);
 
-	// ---- SSR (screen-space scene reflection) inputs ----
-	// HZB is built unconditionally in RenderOcclusion (before the base pass), so it is valid here
-	// even with DeferredLighting=false. GetHZBParameters() isn't RENDERER_API-exported, so replicate
-	// the single value the ray-cast needs: HZBUvFactorAndInvFactor = ViewRect.Size / (2 * HZB.Extent).
-	const FRDGSystemTextures& SystemTex = FRDGSystemTextures::Get(GraphBuilder);
-	if (View.HZB)
+	// ---- SSR: the engine's ScreenSpaceReflections, bound as RenderScreenSpaceReflections (not exported) binds it ----
+	// SSR runs where the engine would trace it (DeferredLighting=false skips the engine's reflection pass, so
+	// this is the view's only SSR). HZB is built unconditionally in RenderOcclusion (before the base pass), so
+	// it is valid here. The trace follows the engine's SSR quality for the view (FSSRQualityDim, 0 = no SSR: the SSR
+	// parameters are unused and left unbound).
+	FNPRSkyLightPS::FPermutationDomain PermutationVector;
+	PermutationVector.Set<FNPRSkyLightPS::FSSRQualityDim>(0);
+	if (View.HZB && NPRLightRenderingUtils::ShouldRenderScreenSpaceReflections(View))
 	{
-		const FIntPoint HZBExtent = View.HZB->Desc.Extent;
-		const float HZBFactorX = (float)View.ViewRect.Width()  / (float)(2 * FMath::Max(HZBExtent.X, 1));
-		const float HZBFactorY = (float)View.ViewRect.Height() / (float)(2 * FMath::Max(HZBExtent.Y, 1));
-		PassParameters->PS.NPRHZBTexture = View.HZB;
-		PassParameters->PS.NPRHZBUvFactorAndInvFactor = FVector4f(HZBFactorX, HZBFactorY, 1.0f / HZBFactorX, 1.0f / HZBFactorY);
-		PassParameters->PS.NPRSSREnabled = 1;
+		const ESSRQuality SSRQuality = NPRLightRenderingUtils::GetScreenSpaceReflectionQuality(View);
+		PermutationVector.Set<FNPRSkyLightPS::FSSRQualityDim>(int32(SSRQuality));
+		PassParameters->PS.SSRParams = NPRLightRenderingUtils::GetScreenSpaceReflectionParams(View, SSRQuality);
 
-		// Copy SceneColor so SSR can read the pre-reflection lit scene while this pass writes SceneColor
-		// (a shader can't sample the render target it writes). Copy the full extent: a view-rect-only copy
-		// leaves the rest uninitialized and the bilinear SSR fetch can read garbage at the edges.
-		// Build a mip chain on the copy so SSR can read a roughness-blurred mip: RayCast accumulates a
-		// Level (8/NumSteps * Roughness per step) we sample at, matching the engine's roughness blur
-		// (SSRTDiffuseIndirect.usf:488 samples the reduced scene color at that Level). 5 mips like the engine.
-		FRDGTextureDesc SceneColorCopyDesc = SceneTextures.Color.Target->Desc;
-		SceneColorCopyDesc.NumMips = 5;
-		SceneColorCopyDesc.Flags |= TexCreate_UAV | TexCreate_ShaderResource;
-		FRDGTextureRef SceneColorCopy = GraphBuilder.CreateTexture(SceneColorCopyDesc, TEXT("NPRSceneColorCopy"));
-		AddCopyTexturePass(GraphBuilder, SceneTextures.Color.Target, SceneColorCopy);
-		FGenerateMips::Execute(GraphBuilder, View.GetFeatureLevel(), SceneColorCopy);
-		PassParameters->PS.NPRSceneColorCopy = SceneColorCopy;
+		// GetHZBParameters (not exported): the furthest HZB and the values the trace reads
+		const FIntPoint HZBExtent = View.HZB->Desc.Extent;
+		const float HZBFactorX = (float)View.ViewRect.Width()  / (float)(2 * HZBExtent.X);
+		const float HZBFactorY = (float)View.ViewRect.Height() / (float)(2 * HZBExtent.Y);
+		FHZBParameters& HZB = PassParameters->PS.HZBParameters;
+		HZB.HZBTexture = View.HZB;
+		HZB.HZBSampler = TStaticSamplerState<SF_Point>::GetRHI();
+		HZB.HZBUvFactorAndInvFactor = FVector4f(HZBFactorX, HZBFactorY, 1.0f / HZBFactorX, 1.0f / HZBFactorY);
+
+		// GetSceneTextureParameters (not exported): the GBuffer the trace decodes, from the scene texture uniform buffer
+		const FSceneTextureUniformParameters& SceneTextureUB = *SceneTextures.UniformBuffer->GetContents();
+		FSceneTextureParameters& SSRSceneTextures = PassParameters->PS.SSRSceneTextures;
+		SSRSceneTextures.SceneDepthTexture = SceneTextureUB.SceneDepthTexture;
+		SSRSceneTextures.GBufferATexture = SceneTextureUB.GBufferATexture;
+		SSRSceneTextures.GBufferBTexture = SceneTextureUB.GBufferBTexture;
+		SSRSceneTextures.GBufferCTexture = SceneTextureUB.GBufferCTexture;
+		SSRSceneTextures.GBufferDTexture = SceneTextureUB.GBufferDTexture;
+		SSRSceneTextures.GBufferETexture = SceneTextureUB.GBufferETexture;
+		SSRSceneTextures.GBufferFTexture = SceneTextureUB.GBufferFTexture;
+
+		// Hit color input as the engine's RenderScreenSpaceReflections (not exported) picks it: the previous frame's
+		// SSRInput post-process output, else its TAA/TSR history, with that frame's viewport, which the shader
+		// reprojects by the velocity. r.SSR.HalfResSceneColor is not followed: the full-resolution history is read.
+		const FPreviousViewInfo& PrevViewInfo = View.PrevViewInfo;
+		const FTemporalAAHistory* History = PrevViewInfo.CustomSSRInput.IsValid() ? &PrevViewInfo.CustomSSRInput
+			: PrevViewInfo.TemporalAAHistory.IsValid() ? &PrevViewInfo.TemporalAAHistory : nullptr;
+		FRDGTextureSRVRef SSRSceneColor = nullptr;
+		FIntRect PrevViewRect = View.ViewRect;
+		FIntPoint PrevBufferSize = View.GetSceneTexturesConfig().Extent;
+		FRDGTextureRef Velocity = FRDGSystemTextures::Get(GraphBuilder).MidGrey;
+		float PrevSceneColorPreExposureCorrection = 1.0f;
+		if (History)
+		{
+			FRDGTextureRef HistoryTexture = GraphBuilder.RegisterExternalTexture(History->RT[0]);
+			SSRSceneColor = GraphBuilder.CreateSRV(HistoryTexture->Desc.IsTextureArray()
+				? FRDGTextureSRVDesc::CreateForSlice(HistoryTexture, History->OutputSliceIndex) : FRDGTextureSRVDesc(HistoryTexture));
+			PrevViewRect = History->ViewportRect;
+			PrevBufferSize = History->ReferenceBufferSize;
+			PrevSceneColorPreExposureCorrection = View.PreExposure / PrevViewInfo.SceneColorPreExposure;
+			// Mid grey (no motion) stays when no velocity was rendered yet, as the engine does
+			if (HasBeenProduced(View.GetSceneTextures().Velocity))
+			{
+				Velocity = View.GetSceneTextures().Velocity;
+			}
+		}
+		else
+		{
+			// Without a history the engine reads this frame's SceneColor, which this pass writes, so read a copy. Copy the
+			// full extent: a hit near the view edge can read outside the view rect.
+			FRDGTextureRef SceneColorCopy = GraphBuilder.CreateTexture(SceneTextures.Color.Target->Desc, TEXT("NPRSceneColorCopy"));
+			AddCopyTexturePass(GraphBuilder, SceneTextures.Color.Target, SceneColorCopy);
+			SSRSceneColor = GraphBuilder.CreateSRV(FRDGTextureSRVDesc(SceneColorCopy));
+		}
+		PassParameters->PS.SceneColor = SSRSceneColor;
+		PassParameters->PS.SceneColorSampler = TStaticSamplerState<SF_Point>::GetRHI();
+		SSRSceneTextures.GBufferVelocityTexture = Velocity;
+		PassParameters->PS.PrevSceneColorPreExposureCorrection = PrevSceneColorPreExposureCorrection;
+		PassParameters->PS.PrevScreenPositionScaleBias = FVector4f(
+			PrevViewRect.Width() * 0.5f / PrevBufferSize.X,
+			-PrevViewRect.Height() * 0.5f / PrevBufferSize.Y,
+			(PrevViewRect.Width() * 0.5f + PrevViewRect.Min.X) / PrevBufferSize.X,
+			(PrevViewRect.Height() * 0.5f + PrevViewRect.Min.Y) / PrevBufferSize.Y);
 	}
-	else
-	{
-		PassParameters->PS.NPRHZBTexture = SystemTex.Black;
-		PassParameters->PS.NPRHZBUvFactorAndInvFactor = FVector4f(1.0f, 1.0f, 1.0f, 1.0f);
-		PassParameters->PS.NPRSSREnabled = 0;
-		PassParameters->PS.NPRSceneColorCopy = SystemTex.Black;
-	}
-	PassParameters->PS.NPRHZBSampler = TStaticSamplerState<SF_Point>::GetRHI();
-	PassParameters->PS.NPRSceneColorSampler = TStaticSamplerState<SF_Trilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+
+	// The engine's EnvBRDF lookup table, bound as its reflection pass binds it
+	PassParameters->PS.PreIntegratedGF = GSystemTextures.PreintegratedGF->GetRHI();
+	PassParameters->PS.PreIntegratedGFSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 
 	// ---- Reflection environment (captures + sky) ----
 	// ReflectionStruct: build from scene reflection/sky data (engine's reflection pass is skipped here).
@@ -981,7 +1037,7 @@ void RenderNPRSkyLight(
 	// VS parameters (fullscreen mode) — reuse directional light VS
 	PassParameters->VS = FNPRDeferredLightVS::GetParameters(View);
 
-	TShaderMapRef<FNPRSkyLightPS> PixelShader(View.ShaderMap);
+	TShaderMapRef<FNPRSkyLightPS> PixelShader(View.ShaderMap, PermutationVector);
 
 	GraphBuilder.AddPass(
 		RDG_EVENT_NAME("NPRSkyLight"),
@@ -1026,7 +1082,8 @@ void RenderNPRSkyLight(
 //=============================================================================
 // PSO precaching, as the engine's DeferredLightGlobalPSOCollector: the light pass permutations the current
 // configuration renders with (ShouldPrecachePermutation) in every pipeline state the pass draws them with,
-// plus the shadow color and sky passes. States come from the setup functions the passes use.
+// plus the shadow color pass and the sky pass permutations the configuration renders with. States come from the
+// setup functions the passes use.
 //=============================================================================
 
 void NPRLightGlobalPSOCollector(
@@ -1075,20 +1132,26 @@ void NPRLightGlobalPSOCollector(
 	SetupDepthStencilInfo(PF_DepthStencil, SceneTexturesConfig.DepthCreateFlags, ERenderTargetLoadAction::ELoad,
 		ERenderTargetLoadAction::ELoad, FExclusiveDepthStencil::DepthRead_StencilWrite, LightTargetsInfo);
 
-	// As the engine collector: a pixel shader whose code is not loaded is skipped rather than loaded here
-	const bool bRequired = false;
-	const EShaderPermutationFlags PermutationFlags = EShaderPermutationFlags::None;
+	// The pixel shader of a permutation the current configuration renders with. As the engine collector, a pixel
+	// shader whose code is not loaded is skipped rather than loaded here.
+	auto GetPrecachedPixelShader = [GlobalShaderMap, ShaderPlatform](FGlobalShaderType& ShaderType, int32 PermutationId) -> FRHIPixelShader*
+	{
+		const bool bRequired = false;
+		const EShaderPermutationFlags PermutationFlags = EShaderPermutationFlags::None;
+		if (!ShaderType.ShouldCompilePermutation(ShaderPlatform, PermutationId, PermutationFlags)
+			|| ShaderType.ShouldPrecachePermutation(ShaderPlatform, PermutationId, PermutationFlags) != EShaderPermutationPrecacheRequest::Precached)
+		{
+			return nullptr;
+		}
+
+		const TShaderRef<FShader> PixelShader = GlobalShaderMap->GetShader(&ShaderType, PermutationId);
+		return PixelShader.IsValid() ? static_cast<FRHIPixelShader*>(PixelShader.GetRHIShaderBase(SF_Pixel, bRequired)) : nullptr;
+	};
+
 	FGlobalShaderType& LightShaderType = FNPRDeferredLightPS::GetStaticType();
 	for (int32 PermutationId = 0; PermutationId < LightShaderType.GetPermutationCount(); PermutationId++)
 	{
-		if (!LightShaderType.ShouldCompilePermutation(ShaderPlatform, PermutationId, PermutationFlags)
-			|| LightShaderType.ShouldPrecachePermutation(ShaderPlatform, PermutationId, PermutationFlags) != EShaderPermutationPrecacheRequest::Precached)
-		{
-			continue;
-		}
-
-		const TShaderRef<FShader> PixelShader = GlobalShaderMap->GetShader(&LightShaderType, PermutationId);
-		FRHIPixelShader* PixelShaderRHI = PixelShader.IsValid() ? static_cast<FRHIPixelShader*>(PixelShader.GetRHIShaderBase(SF_Pixel, bRequired)) : nullptr;
+		FRHIPixelShader* PixelShaderRHI = GetPrecachedPixelShader(LightShaderType, PermutationId);
 		if (!PixelShaderRHI)
 		{
 			continue;
@@ -1131,7 +1194,15 @@ void NPRLightGlobalPSOCollector(
 		AddPSOInitializer(GraphicsPSOInit, SceneColorTargetsInfo);
 	};
 	AddFullscreenAdditivePSO(TShaderMapRef<FNPRDeferredShadowPS>(GlobalShaderMap).GetPixelShader());
-	AddFullscreenAdditivePSO(TShaderMapRef<FNPRSkyLightPS>(GlobalShaderMap).GetPixelShader());
+
+	FGlobalShaderType& SkyShaderType = FNPRSkyLightPS::GetStaticType();
+	for (int32 PermutationId = 0; PermutationId < SkyShaderType.GetPermutationCount(); PermutationId++)
+	{
+		if (FRHIPixelShader* PixelShaderRHI = GetPrecachedPixelShader(SkyShaderType, PermutationId))
+		{
+			AddFullscreenAdditivePSO(PixelShaderRHI);
+		}
+	}
 }
 
 FRegisterGlobalPSOCollectorFunction RegisterNPRLightPSOCollector(
