@@ -40,7 +40,7 @@ enum class ENPRLightSourceShape : uint8
 enum class ENPRShadowType : uint8
 {
 	None = 0,         // No shadow
-	PointCubemap = 1, // Point light cubemap PCF (ShadowDepthCubeTexture)
+	PointCubemap = 1, // One-pass cubemap PCF (ShadowDepthCubeTexture): point and rect lights
 	Shadow2D = 2,     // 2D ManualPCF — Spot (single matrix) or Directional (CSM cascades)
 	MAX
 };
@@ -144,52 +144,39 @@ class FNPRDeferredLightPS : public FGlobalShader
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
 		FPermutationDomain PermutationVector(Parameters.PermutationId);
-		
-		// Source texture only valid for Rect lights (engine identical)
-		if (PermutationVector.Get<FSourceShapeDim>() != ENPRLightSourceShape::Rect 
-			&& PermutationVector.Get<FSourceTextureDim>())
+
+		// Permutations RemapPermutation folds into another one are never requested
+		if (RemapPermutation(PermutationVector) != PermutationVector)
 		{
 			return false;
 		}
-		
-		// Directional lights don't use cubemap shadows (engine identical)
-		if (PermutationVector.Get<FSourceShapeDim>() == ENPRLightSourceShape::Directional
-			&& PermutationVector.Get<FShadowTypeDim>() == ENPRShadowType::PointCubemap)
+
+		// Whole-scene shadows: directional lights use CSM, spot lights a 2D shadow map, point and rect lights a
+		// one-pass cubemap (the light proxies' bOnePassPointLightShadow)
+		switch (PermutationVector.Get<FShadowTypeDim>())
 		{
-			return false;
+		case ENPRShadowType::PointCubemap:
+			if (PermutationVector.Get<FSourceShapeDim>() == ENPRLightSourceShape::Directional)
+			{
+				return false;
+			}
+			break;
+		case ENPRShadowType::Shadow2D:
+			if (PermutationVector.Get<FSourceShapeDim>() == ENPRLightSourceShape::Rect)
+			{
+				return false;
+			}
+			break;
+		default:
+			break;
 		}
-		
-		// Rect lights don't use cubemap shadows (use 2D shadow maps like spot lights)
-		if (PermutationVector.Get<FSourceShapeDim>() == ENPRLightSourceShape::Rect
-			&& PermutationVector.Get<FShadowTypeDim>() == ENPRShadowType::PointCubemap)
-		{
-			return false;
-		}
-		
+
 		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
 	}
-	
-	// Don't precache rarely used permutations to reduce initial shader compilation
-	// (engine uses this pattern for FVisualizeCullingDim and other debug features)
-	static EShaderPermutationPrecacheRequest ShouldPrecachePermutation(const FGlobalShaderPermutationParameters& Parameters)
-	{
-		FPermutationDomain PermutationVector(Parameters.PermutationId);
-		
-		// Don't precache lighting channels variants - most scenes don't use them
-		// They will be compiled on-demand when actually needed
-		if (PermutationVector.Get<FLightingChannelsDim>())
-		{
-			return EShaderPermutationPrecacheRequest::NotPrecached;
-		}
-		
-		// Don't precache high shadow quality variants (3, 4) - quality 2 is usually sufficient
-		if (PermutationVector.Get<FShadowQualityDim>() > 2)
-		{
-			return EShaderPermutationPrecacheRequest::NotPrecached;
-		}
-		
-		return FGlobalShader::ShouldPrecachePermutation(Parameters);
-	}
+
+	// Precached: the permutations the current configuration renders with. Lighting channels and the other
+	// shadow qualities compile when first used (NotPrecached keeps them valid at runtime).
+	static EShaderPermutationPrecacheRequest ShouldPrecachePermutation(const FGlobalShaderPermutationParameters& Parameters);
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
 	{
@@ -219,25 +206,18 @@ class FNPRDeferredLightPS : public FGlobalShader
 
 	static FPermutationDomain RemapPermutation(FPermutationDomain PermutationVector)
 	{
-		// Source texture only valid for Rect lights
+		// Source texture only valid for Rect lights (engine identical)
 		if (PermutationVector.Get<FSourceShapeDim>() != ENPRLightSourceShape::Rect)
 		{
 			PermutationVector.Set<FSourceTextureDim>(false);
 		}
-		
-		// Directional + PointCubemap is invalid (directional lights don't use cubemaps)
-		if (PermutationVector.Get<FSourceShapeDim>() == ENPRLightSourceShape::Directional
-			&& PermutationVector.Get<FShadowTypeDim>() == ENPRShadowType::PointCubemap)
-		{
-			PermutationVector.Set<FShadowTypeDim>(ENPRShadowType::None);
-		}
-		
-		// No shadow → SHADOW_QUALITY is meaningless, force to 1 to avoid duplicate variants
+
+		// No shadow: SHADOW_QUALITY is unused
 		if (PermutationVector.Get<FShadowTypeDim>() == ENPRShadowType::None)
 		{
 			PermutationVector.Set<FShadowQualityDim>(1);
 		}
-		
+
 		return PermutationVector;
 	}
 	
@@ -372,8 +352,21 @@ END_SHADER_PARAMETER_STRUCT()
 
 namespace NPRLightRendering
 {
+	// Shadow mask: light passes write it (max blend), the shadow color pass reads it
+	FRDGTextureDesc GetShadowMaskDesc(FIntPoint Extent);
+
+	// Lighting channels per pixel, copied from the scene stencil as the engine's
+	// CopyStencilToLightingChannelTexture. Nanite pixels have no channel bits in stencil and read as the default
+	// channel (the engine takes theirs from the Nanite shading mask, which the base pass hook cannot reach).
+	// Null when the view has no primitive outside the default channel.
+	FRDGTextureRef CopyStencilToLightingChannelTexture(
+		FRDGBuilder& GraphBuilder,
+		const FViewInfo& View,
+		FRDGTextureRef SceneDepthTexture);
+
 	// Render a single light using NPR BRDF
-	// Outputs to SceneColor (additive) and ShadowMaskTexture (Min blend)
+	// Outputs to SceneColor (additive) and ShadowMaskTexture (max blend)
+	// LightingChannelsTexture: from CopyStencilToLightingChannelTexture (may be null)
 	void RenderNPRLight(
 		FRDGBuilder& GraphBuilder,
 		const FScene* Scene,

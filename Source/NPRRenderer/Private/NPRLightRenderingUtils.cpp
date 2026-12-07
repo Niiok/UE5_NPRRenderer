@@ -438,6 +438,56 @@ bool NPRLightRenderingUtils::ShouldRenderLight(const FLightSceneInfo* LightScene
 }
 
 //=============================================================================
+// Depth bounds test (LightRendering.cpp)
+//=============================================================================
+
+// r.AllowDepthBoundsTest is not render thread safe: the engine reads the int it refers to on the render thread, and
+// reading it through the console variable there logs a warning. A sink copies it on the game thread instead.
+static int32 GNPRAllowDepthBoundsTest = 1;
+
+static void UpdateNPRAllowDepthBoundsTest()
+{
+	const IConsoleVariable* CVarAllowDepthBoundsTest = IConsoleManager::Get().FindConsoleVariable(TEXT("r.AllowDepthBoundsTest"), false);
+	GNPRAllowDepthBoundsTest = CVarAllowDepthBoundsTest ? CVarAllowDepthBoundsTest->GetInt() : 1;
+}
+
+static FAutoConsoleVariableSink CVarSinkNPRAllowDepthBoundsTest(FConsoleCommandDelegate::CreateStatic(&UpdateNPRAllowDepthBoundsTest));
+
+bool NPRLightRenderingUtils::UseDepthBoundsTest()
+{
+	return GSupportsDepthBoundsTest && GNPRAllowDepthBoundsTest != 0;
+}
+
+void NPRLightRenderingUtils::CalculateLightNearFarDepthFromBounds(const FViewInfo& View, const FSphere& LightBounds, float& NearDepth, float& FarDepth)
+{
+	const FMatrix ViewProjection = View.ViewMatrices.GetWorldToClip();
+	const FVector ViewDirection = View.GetViewDirection();
+
+	// Bounds center pushed along the view direction by its radius
+	const FVector FarPoint = LightBounds.Center + LightBounds.W * ViewDirection;
+	const FVector4 FarPoint4Clip = ViewProjection.TransformFVector4(FVector4(FarPoint, 1.f));
+	FarDepth = FarPoint4Clip.Z / FarPoint4Clip.W;
+
+	// Bounds center pulled back along the view direction by its radius
+	const FVector NearPoint = LightBounds.Center - LightBounds.W * ViewDirection;
+	const FVector4 NearPoint4Clip = ViewProjection.TransformFVector4(FVector4(NearPoint, 1.f));
+	NearDepth = NearPoint4Clip.Z / NearPoint4Clip.W;
+
+	// Behind the view: the near clip plane's depth (1 with reversed Z)
+	if (NearPoint4Clip.W < 0)
+	{
+		NearDepth = 1;
+	}
+	if (FarPoint4Clip.W < 0)
+	{
+		FarDepth = 1;
+	}
+
+	NearDepth = FMath::Clamp(NearDepth, 0.0f, 1.0f);
+	FarDepth = FMath::Clamp(FarDepth, 0.0f, 1.0f);
+}
+
+//=============================================================================
 // GetFirstWholeSceneShadowForLight - Helper to find shadow info for a light
 // For CSM, prioritizes cascade 0 (nearest cascade) which has the highest resolution
 // for close objects. This matches how engine renders directional light shadows.

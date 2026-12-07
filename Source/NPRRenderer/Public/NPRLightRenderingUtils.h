@@ -177,6 +177,14 @@ class FNPRDeferredLightVS : public FGlobalShader
 namespace NPRLightRenderingUtils
 {
 	bool ShouldRenderLight(const FLightSceneInfo* LightSceneInfo, const FViewInfo& View, bool bOffscreen = false);
+
+	// Depth bounds test for radial light passes, as the engine's SetupLightGraphicsPSOState
+	// (GSupportsDepthBoundsTest && r.AllowDepthBoundsTest)
+	bool UseDepthBoundsTest();
+
+	// Replicate CalculateLightNearFarDepthFromBounds (static in LightRendering.cpp): device depth range of
+	// the light's bounding sphere along the view direction
+	void CalculateLightNearFarDepthFromBounds(const FViewInfo& View, const FSphere& LightBounds, float& NearDepth, float& FarDepth);
 }
 
 //=============================================================================

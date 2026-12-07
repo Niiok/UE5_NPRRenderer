@@ -26,9 +26,19 @@ Direct lighting uses a deferred light shader with `FDeferredLightData` and `Defe
 | Light type | Rendering |
 | --- | --- |
 | Directional Light | Fullscreen deferred pass with up to four CSM cascades, faded and filtered as the engine's shadow projection does |
-| Point Light | Light-volume deferred pass with one-pass cubemap shadow support |
-| Spot Light | Light-volume deferred pass with 2D-shadow support |
-| Rect Light | Light-volume deferred pass with source-texture and 2D-shadow support |
+| Point Light | Light-volume deferred pass with one-pass cubemap shadows |
+| Spot Light | Light-volume deferred pass with 2D shadows |
+| Rect Light | Light-volume deferred pass with source textures and one-pass cubemap shadows (the engine renders rect light shadows as cubemaps) |
+
+Light-volume passes use the engine's depth bounds test (`r.AllowDepthBoundsTest`), so pixels outside the light's depth range are rejected before the pixel shader runs. Shadows fade with the engine's per-view shadow fade; a shadow that has faded out renders its light unshadowed.
+
+### Lighting Channels
+
+When the view has primitives outside the default lighting channel, the engine's shader copies the lighting channels out of the scene stencil before the light passes. Nanite primitives are lit as the default channel: the engine reads their channels from the Nanite shading mask, which the base pass hook cannot reach.
+
+### PSO Precaching
+
+Graphics PSOs for the light, shadow, and sky passes are precached at startup for the current configuration: no lighting channels and the shadow quality of `r.ShadowQuality`. Lighting-channel permutations and other shadow qualities compile when first used.
 
 ## Shadow Compositing
 

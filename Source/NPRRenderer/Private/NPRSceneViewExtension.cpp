@@ -142,33 +142,26 @@ void FNPRSceneViewExtension::PostRenderBasePassDeferred_RenderThread(
 	MinimalSceneTextures.Color.Target = RenderTargets[0].GetTexture();
 	MinimalSceneTextures.Depth.Target = RenderTargets.DepthStencil.GetTexture();
 	
-	// Shadow mask: light passes write it (Max blend, any light brightens), the NPR shadow pass reads it
-	// to apply the shadow color from GBuffer.CustomData.rgb.
-	FRDGTextureDesc ShadowMaskDesc = FRDGTextureDesc::Create2D(
-		MinimalSceneTextures.Color.Target->Desc.Extent,
-		PF_R8,  // Single channel, 8-bit is sufficient for shadow mask
-		FClearValueBinding::Black,  // Initialize to 0.0 (fully in shadow - no lights yet)
-		TexCreate_RenderTargetable | TexCreate_ShaderResource);
-	
-	FRDGTextureRef ShadowMaskTexture = GraphBuilder.CreateTexture(ShadowMaskDesc, TEXT("NPRShadowMask"));
-	
-	// Clear shadow mask to 0.0 (fully in shadow) before light passes
-	// Max blend: any light with shadowMask > 0 will brighten the pixel
+	RDG_EVENT_SCOPE(GraphBuilder, "NPR_Lighting");
+
+	// Shadow mask: light passes write it (max blend, any light brightens), the NPR shadow pass reads it
+	// to apply the shadow color from GBuffer.CustomData.rgb. Cleared to 0: fully in shadow, no light yet.
+	FRDGTextureRef ShadowMaskTexture = GraphBuilder.CreateTexture(
+		NPRLightRendering::GetShadowMaskDesc(MinimalSceneTextures.Color.Target->Desc.Extent), TEXT("NPRShadowMask"));
 	AddClearRenderTargetPass(GraphBuilder, ShadowMaskTexture, FLinearColor::Black);
-	
+
 	// Collect visible lights from scene (matching engine's RenderLights)
 	TArray<const FLightSceneInfo*, SceneRenderingAllocator> DirectionalLights;
 	TArray<const FLightSceneInfo*, SceneRenderingAllocator> LocalLights;
 	CollectVisibleLights(Scene, View, DirectionalLights, LocalLights);
-	
-	// Lighting channels texture (may be null if not used)
-	FRDGTextureRef LightingChannelsTexture = nullptr;
-	
-	RDG_EVENT_SCOPE(GraphBuilder, "NPR_Lighting");
+
+	// Null unless the view has primitives outside the default lighting channel
+	FRDGTextureRef LightingChannelsTexture = NPRLightRendering::CopyStencilToLightingChannelTexture(
+		GraphBuilder, View, MinimalSceneTextures.Depth.Target);
 
 	//=========================================================================
 	// Render Directional Lights (Per-light passes like engine)
-	// Each pass writes to SceneColor (additive) and ShadowMask (min blend)
+	// Each pass writes to SceneColor (additive) and ShadowMask (max blend)
 	//=========================================================================
 	
 	for (const FLightSceneInfo* LightSceneInfo : DirectionalLights)

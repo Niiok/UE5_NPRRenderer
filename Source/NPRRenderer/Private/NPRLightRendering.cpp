@@ -17,6 +17,8 @@
 #include "LightSceneInfo.h"
 #include "HAL/IConsoleManager.h"
 #include "PostProcess/SceneFilterRendering.h"  // For DrawRectangle
+#include "PostProcess/SceneRenderTargets.h"  // For STENCIL_LIGHTING_CHANNELS_BIT_ID
+#include "ScreenPass.h"  // For AddDrawScreenPass
 #include "SystemTextures.h"  // For FRDGSystemTextures
 #include "PSOPrecache.h"  // For FRegisterGlobalPSOCollectorFunction
 #include "PSOPrecacheValidation.h"  // For PSO_PRECACHING_VALIDATE
@@ -57,6 +59,24 @@ static uint32 GetNPRShadowQuality()
 	return FMath::Clamp(Quality, 1, 4);
 }
 
+EShaderPermutationPrecacheRequest FNPRDeferredLightPS::ShouldPrecachePermutation(const FGlobalShaderPermutationParameters& Parameters)
+{
+	FPermutationDomain PermutationVector(Parameters.PermutationId);
+
+	if (PermutationVector.Get<FLightingChannelsDim>())
+	{
+		return EShaderPermutationPrecacheRequest::NotPrecached;
+	}
+
+	if (PermutationVector.Get<FShadowTypeDim>() != ENPRShadowType::None
+		&& PermutationVector.Get<FShadowQualityDim>() != (int32)GetNPRShadowQuality())
+	{
+		return EShaderPermutationPrecacheRequest::NotPrecached;
+	}
+
+	return FGlobalShader::ShouldPrecachePermutation(Parameters);
+}
+
 //=============================================================================
 // Shader Implementation
 //=============================================================================
@@ -66,57 +86,107 @@ IMPLEMENT_GLOBAL_SHADER(FNPRDeferredShadowPS, "/Plugin/NPRRenderer/Private/NPRSh
 IMPLEMENT_GLOBAL_SHADER(FNPRSkyLightPS, "/Plugin/NPRRenderer/Private/NPRSkyLightPixelShader.usf", "MainPS", SF_Pixel);
 
 //=============================================================================
-// Setup PSO for Light Rendering (same as engine's SetupLightGraphicsPSOState)
+// Lighting channels: the engine's stencil copy (FCopyStencilToLightingChannelsPS in LightRendering.cpp,
+// not exported), bound to the engine shader. The engine makes this texture after the base pass hook.
 //=============================================================================
 
-static uint32 SetupNPRLightGraphicsPSOState(
+class FNPRCopyStencilToLightingChannelsPS : public FGlobalShader
+{
+	DECLARE_GLOBAL_SHADER(FNPRCopyStencilToLightingChannelsPS);
+	SHADER_USE_PARAMETER_STRUCT(FNPRCopyStencilToLightingChannelsPS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_STRUCT_INCLUDE(FViewShaderParameters, View)
+		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float>, SceneStencilTexture)
+		SHADER_PARAMETER(uint32, bStencilHasCastShadowBit)
+		RENDER_TARGET_BINDING_SLOTS()
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+	}
+
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		OutEnvironment.SetDefine(TEXT("STENCIL_LIGHTING_CHANNELS_SHIFT"), STENCIL_LIGHTING_CHANNELS_BIT_ID);
+		OutEnvironment.SetRenderTargetOutputFormat(0, PF_R16_UINT);
+	}
+};
+
+IMPLEMENT_GLOBAL_SHADER(FNPRCopyStencilToLightingChannelsPS, "/Engine/Private/DownsampleDepthPixelShader.usf", "CopyStencilToLightingChannelsPS", SF_Pixel);
+
+//=============================================================================
+// Pipeline state, as the engine's SetupLightGraphicsPSOState (no Substrate). Shared by the passes and the
+// PSO collector so precached PSOs match the ones drawn with.
+//=============================================================================
+
+static void SetupNPRLightGraphicsPSOState(
 	bool bIsDirectional,
 	bool bCameraInsideLightGeometry,
 	bool bReverseCulling,
-	FGraphicsPipelineStateInitializer& GraphicsPSOInit,
-	EShaderPlatform ShaderPlatform)
+	FGraphicsPipelineStateInitializer& GraphicsPSOInit)
 {
-	// MRT Blend States:
-	// RT0 (SceneColor): Additive blend (one + one)
-	// RT1 (ShadowMask): Max blend - any light illuminating removes shadow tint
-	//   If any light has shadowMask close to 1.0, the pixel is lit and tint fades
+	// RT0 SceneColor: additive. RT1 shadow mask: max, so any light that lights the pixel removes the shadow color.
 	GraphicsPSOInit.BlendState = TStaticBlendState<
-		CW_RGBA, BO_Add, BF_One, BF_One, BO_Add, BF_One, BF_One,  // RT0: Scene Color (additive)
-		CW_RED, BO_Max, BF_One, BF_One, BO_Max, BF_One, BF_One    // RT1: Shadow Mask (max blend - brightest wins)
+		CW_RGBA, BO_Add, BF_One, BF_One, BO_Add, BF_One, BF_One,
+		CW_RED,  BO_Max, BF_One, BF_One, BO_Max, BF_One, BF_One
 	>::GetRHI();
 	GraphicsPSOInit.PrimitiveType = PT_TriangleList;
-	
+
 	if (bIsDirectional)
 	{
 		// Fullscreen pass
+		GraphicsPSOInit.bDepthBounds = false;
 		GraphicsPSOInit.BoundShaderState.VertexDeclarationRHI = GFilterVertexDeclaration.VertexDeclarationRHI;
 		GraphicsPSOInit.RasterizerState = TStaticRasterizerState<FM_Solid, CM_None>::GetRHI();
 		GraphicsPSOInit.DepthStencilState = TStaticDepthStencilState<false, CF_Always>::GetRHI();
-		return 0;
 	}
 	else
 	{
-		// Stencil geometry pass
+		// Bounding geometry. The depth bounds test skips pixels outside the light's depth range.
+		GraphicsPSOInit.bDepthBounds = NPRLightRenderingUtils::UseDepthBoundsTest();
 		GraphicsPSOInit.BoundShaderState.VertexDeclarationRHI = GetVertexDeclarationFVector4();
-		
+
 		if (bCameraInsideLightGeometry)
 		{
-			// Render backfaces (same as engine: InternalSetBoundingGeometryRasterizerState + CF_Always)
-			GraphicsPSOInit.RasterizerState = bReverseCulling 
+			// Back faces, no depth test (engine InternalSetBoundingGeometryRasterizerState)
+			GraphicsPSOInit.RasterizerState = bReverseCulling
 				? TStaticRasterizerState<FM_Solid, CM_CW>::GetRHI()
 				: TStaticRasterizerState<FM_Solid, CM_CCW>::GetRHI();
 			GraphicsPSOInit.DepthStencilState = TStaticDepthStencilState<false, CF_Always>::GetRHI();
 		}
 		else
 		{
-			// Render frontfaces (same as engine: InternalSetBoundingGeometryRasterizerState + CF_DepthNearOrEqual)
-			GraphicsPSOInit.RasterizerState = bReverseCulling 
+			// Front faces with the depth test, for HiZ rejection
+			GraphicsPSOInit.RasterizerState = bReverseCulling
 				? TStaticRasterizerState<FM_Solid, CM_CCW>::GetRHI()
 				: TStaticRasterizerState<FM_Solid, CM_CW>::GetRHI();
 			GraphicsPSOInit.DepthStencilState = TStaticDepthStencilState<false, CF_DepthNearOrEqual>::GetRHI();
 		}
-		return 0;
 	}
+}
+
+// Shadow color and sky passes: fullscreen, additive to SceneColor
+static void SetupNPRFullscreenAdditivePSOState(FGraphicsPipelineStateInitializer& GraphicsPSOInit)
+{
+	GraphicsPSOInit.BlendState = TStaticBlendState<CW_RGBA, BO_Add, BF_One, BF_One, BO_Add, BF_One, BF_One>::GetRHI();
+	GraphicsPSOInit.RasterizerState = TStaticRasterizerState<FM_Solid, CM_None>::GetRHI();
+	GraphicsPSOInit.DepthStencilState = TStaticDepthStencilState<false, CF_Always>::GetRHI();
+	GraphicsPSOInit.PrimitiveType = PT_TriangleList;
+	GraphicsPSOInit.BoundShaderState.VertexDeclarationRHI = GFilterVertexDeclaration.VertexDeclarationRHI;
+}
+
+static void ValidateNPRPSOPrecacheState(const FGraphicsPipelineStateInitializer& GraphicsPSOInit)
+{
+#if PSO_PRECACHING_VALIDATE
+	if (PSOCollectorStats::IsFullPrecachingValidationEnabled())
+	{
+		static const int32 GlobalPSOCollectorIndex = FGlobalPSOCollectorManager::GetIndex(NPRLightPSOCollectorName);
+		PSOCollectorStats::CheckGlobalGraphicsPipelineStateInCache(GraphicsPSOInit, GlobalPSOCollectorIndex);
+	}
+#endif
 }
 
 //=============================================================================
@@ -152,7 +222,7 @@ static void InternalRenderNPRLight(
 			((FVector(View.ViewMatrices.GetViewOrigin()) - LightBounds.Center).SizeSquared() < FMath::Square(LightBounds.W * 1.05f + View.NearClippingDistance * 2.0f)
 			|| !View.IsPerspectiveProjection());
 
-		SetupNPRLightGraphicsPSOState(bIsDirectional, bCameraInsideLightGeometry, View.bReverseCulling, GraphicsPSOInit, View.GetShaderPlatform());
+		SetupNPRLightGraphicsPSOState(bIsDirectional, bCameraInsideLightGeometry, View.bReverseCulling, GraphicsPSOInit);
 
 		// Set viewport
 		RHICmdList.SetViewport(View.ViewRect.Min.X, View.ViewRect.Min.Y, 0.0f, View.ViewRect.Max.X, View.ViewRect.Max.Y, 1.0f);
@@ -166,14 +236,7 @@ static void InternalRenderNPRLight(
 
 			GraphicsPSOInit.BoundShaderState.VertexShaderRHI = VertexShader.GetVertexShader();
 			GraphicsPSOInit.BoundShaderState.PixelShaderRHI = PixelShader.GetPixelShader();
-
-#if PSO_PRECACHING_VALIDATE
-			if (PSOCollectorStats::IsFullPrecachingValidationEnabled())
-			{
-				static const int32 GlobalPSOCollectorIndex = FGlobalPSOCollectorManager::GetIndex(NPRLightPSOCollectorName);
-				PSOCollectorStats::CheckGlobalGraphicsPipelineStateInCache(GraphicsPSOInit, GlobalPSOCollectorIndex);
-			}
-#endif
+			ValidateNPRPSOPrecacheState(GraphicsPSOInit);
 
 			SetGraphicsPipelineState(RHICmdList, GraphicsPSOInit, 0);
 
@@ -201,19 +264,27 @@ static void InternalRenderNPRLight(
 
 			GraphicsPSOInit.BoundShaderState.VertexShaderRHI = VertexShader.GetVertexShader();
 			GraphicsPSOInit.BoundShaderState.PixelShaderRHI = PixelShader.GetPixelShader();
-
-#if PSO_PRECACHING_VALIDATE
-			if (PSOCollectorStats::IsFullPrecachingValidationEnabled())
-			{
-				static const int32 GlobalPSOCollectorIndex = FGlobalPSOCollectorManager::GetIndex(NPRLightPSOCollectorName);
-				PSOCollectorStats::CheckGlobalGraphicsPipelineStateInCache(GraphicsPSOInit, GlobalPSOCollectorIndex);
-			}
-#endif
+			ValidateNPRPSOPrecacheState(GraphicsPSOInit);
 
 			SetGraphicsPipelineState(RHICmdList, GraphicsPSOInit, 0);
 
 			SetShaderParameters(RHICmdList, VertexShader, VertexShader.GetVertexShader(), PassParameters->VS);
 			SetShaderParameters(RHICmdList, PixelShader, PixelShader.GetPixelShader(), PassParameters->PS);
+
+			if (GraphicsPSOInit.bDepthBounds)
+			{
+				// Reversed Z: far < near. A degenerate range (both ends clamped to the same value) tests nothing,
+				// as the engine's InternalRenderLight.
+				float NearDepth = 1.0f;
+				float FarDepth = 0.0f;
+				NPRLightRenderingUtils::CalculateLightNearFarDepthFromBounds(View, LightBounds, NearDepth, FarDepth);
+				if (NearDepth <= FarDepth)
+				{
+					NearDepth = 1.0f;
+					FarDepth = 0.0f;
+				}
+				RHICmdList.SetDepthBounds(FarDepth, NearDepth);
+			}
 
 			// Draw stenciling geometry using our replicated geometry (sphere or cone)
 			if (LightSceneInfo->Proxy->GetLightType() == LightType_Point ||
@@ -235,6 +306,41 @@ static void InternalRenderNPRLight(
 
 namespace NPRLightRendering
 {
+
+FRDGTextureDesc GetShadowMaskDesc(FIntPoint Extent)
+{
+	// One channel, cleared to 0 (no light) before the light passes
+	return FRDGTextureDesc::Create2D(Extent, PF_R8, FClearValueBinding::Black, TexCreate_RenderTargetable | TexCreate_ShaderResource);
+}
+
+FRDGTextureRef CopyStencilToLightingChannelTexture(
+	FRDGBuilder& GraphBuilder,
+	const FViewInfo& View,
+	FRDGTextureRef SceneDepthTexture)
+{
+	if (!View.bUsesLightingChannels || !SceneDepthTexture)
+	{
+		return nullptr;
+	}
+
+	const FRDGTextureDesc Desc = FRDGTextureDesc::Create2D(SceneDepthTexture->Desc.Extent, PF_R8_UINT, FClearValueBinding::None, TexCreate_RenderTargetable | TexCreate_ShaderResource);
+	FRDGTextureRef LightingChannelsTexture = GraphBuilder.CreateTexture(Desc, TEXT("NPRLightingChannels"));
+
+	auto* PassParameters = GraphBuilder.AllocParameters<FNPRCopyStencilToLightingChannelsPS::FParameters>();
+	PassParameters->RenderTargets[0] = FRenderTargetBinding(LightingChannelsTexture, ERenderTargetLoadAction::ENoAction);
+	PassParameters->SceneStencilTexture = GraphBuilder.CreateSRV(FRDGTextureSRVDesc::CreateWithPixelFormat(SceneDepthTexture, PF_X24_G8));
+	// FViewInfo::GetShaderParameters (not exported)
+	PassParameters->View.View = View.ViewUniformBuffer;
+	PassParameters->View.InstancedView = View.GetInstancedViewUniformBuffer();
+	// The light pass reads only the lighting channel bits
+	PassParameters->bStencilHasCastShadowBit = 1;
+
+	TShaderMapRef<FNPRCopyStencilToLightingChannelsPS> PixelShader(View.ShaderMap);
+	const FScreenPassTextureViewport Viewport(LightingChannelsTexture, View.ViewRect);
+	AddDrawScreenPass(GraphBuilder, RDG_EVENT_NAME("NPRCopyStencilToLightingChannels"), View, Viewport, Viewport, PixelShader, PassParameters);
+
+	return LightingChannelsTexture;
+}
 
 void RenderNPRLight(
 	FRDGBuilder& GraphBuilder,
@@ -258,9 +364,11 @@ void RenderNPRLight(
 	const ELightComponentType LightType = (ELightComponentType)LightProxy->GetLightType();
 	const bool bIsRadial = LightType != LightType_Directional;
 
-	// Get shadow info for all lights (Point/Spot/Directional)
-	const FProjectedShadowInfo* ShadowInfo = nullptr;  // First cascade (for point/spot lights or fallback)
-	TArray<const FProjectedShadowInfo*, TInlineAllocator<4>> CSMCascades;  // All CSM cascades for directional lights
+	// Whole-scene shadow of the light for View: the CSM cascades of a directional light (ShadowInfo = cascade 0),
+	// or the shadow of a point/spot/rect light
+	const FProjectedShadowInfo* ShadowInfo = nullptr;
+	TArray<const FProjectedShadowInfo*, TInlineAllocator<4>> CSMCascades;
+	float ShadowFadeAlpha = 0.0f;
 	{
 		ISceneRenderer* SceneRendererInterface = View.Family->GetSceneRenderer();
 		if (SceneRendererInterface)
@@ -269,21 +377,31 @@ void RenderNPRLight(
 			if (LightSceneInfo->Id.GetIndex() < SceneRenderer->VisibleLightInfos.Num())
 			{
 				const FVisibleLightInfo& VisibleLightInfo = SceneRenderer->VisibleLightInfos[LightSceneInfo->Id];
-				
-				// For directional lights, get all CSM cascades
 				if (!bIsRadial)
 				{
 					NPRLightRenderingUtils::GetAllWholeSceneDirectionalShadows(View, VisibleLightInfo, CSMCascades);
 					if (CSMCascades.Num() > 0)
 					{
-						ShadowInfo = CSMCascades[0];  // First cascade for shared resources
+						ShadowInfo = CSMCascades[0];
 					}
 				}
 				else
 				{
-					// For point/spot lights, get first shadow
 					ShadowInfo = NPRLightRenderingUtils::GetFirstWholeSceneShadowForLight(VisibleLightInfo);
 				}
+			}
+
+			// Fade alpha of the shadow in this view (FadeAlphas is indexed like the renderer's views). As the
+			// engine's shadow projection, a shadow at or below 1/256 is not applied: the light renders unshadowed.
+			const int32 ViewIndex = SceneRenderer->Views.IndexOfByPredicate([&View](const FViewInfo& Candidate) { return &Candidate == &View; });
+			if (ShadowInfo && ShadowInfo->FadeAlphas.IsValidIndex(ViewIndex))
+			{
+				ShadowFadeAlpha = ShadowInfo->FadeAlphas[ViewIndex];
+			}
+			if (ShadowFadeAlpha <= 1.0f / 256.0f)
+			{
+				ShadowInfo = nullptr;
+				CSMCascades.Reset();
 			}
 		}
 	}
@@ -445,23 +563,13 @@ void RenderNPRLight(
 		// Default ShadowSharpen on light is 0.0, so default shader value is 1.0
 		// Shader: Shadow = saturate((Shadow - 0.5) * ShadowSharpen + 0.5)
 		PassParameters->PS.ShadowSharpen = LightProxy->GetShadowSharpen() * 7.0f + 1.0f;
-		
-		// ShadowFadeFraction: from FProjectedShadowInfo::FadeAlphas[0] (default 1.0)
-		// Engine: FadedShadow = lerp(1.0f, Shadow, ShadowFadeFraction)
-		// For CSM, this is typically 1.0 since distance fade is handled separately
-		float ShadowFadeValue = 1.0f;
-		if (ShadowInfo && ShadowInfo->FadeAlphas.Num() > 0)
-		{
-			ShadowFadeValue = ShadowInfo->FadeAlphas[0];
-		}
-		PassParameters->PS.ShadowFadeFraction = ShadowFadeValue;
+
+		// Engine: FadedShadow = lerp(1, Shadow, FadeAlphas[ViewIndex])
+		PassParameters->PS.ShadowFadeFraction = ShadowFadeAlpha;
 	}
 
-	// Lighting channels texture
-	if (LightingChannelsTexture)
-	{
-		PassParameters->PS.LightingChannelsTexture = LightingChannelsTexture;
-	}
+	// Lighting channels: set when View.bUsesLightingChannels (CopyStencilToLightingChannelTexture)
+	PassParameters->PS.LightingChannelsTexture = LightingChannelsTexture;
 
 	// IES texture (currently unused - USE_IES_PROFILE=0)
 	// if (bUseIESTexture)
@@ -487,14 +595,9 @@ void RenderNPRLight(
 	// NPR Phase 1: No CVar parameters to bind
 	// All NPR parameters are derived from GBuffer values in the shader
 
-	// Render targets (MRT)
-	// RT0: Scene Color (additive blend)
+	// Render targets (MRT, blend in SetupNPRLightGraphicsPSOState): RT0 SceneColor, RT1 shadow mask
 	PassParameters->PS.RenderTargets[0] = FRenderTargetBinding(SceneTextures.Color.Target, ERenderTargetLoadAction::ELoad);
-	// RT1: Shadow Mask (min blend - darkest shadow wins)
-	if (ShadowMaskTexture)
-	{
-		PassParameters->PS.RenderTargets[1] = FRenderTargetBinding(ShadowMaskTexture, ERenderTargetLoadAction::ELoad);
-	}
+	PassParameters->PS.RenderTargets[1] = FRenderTargetBinding(ShadowMaskTexture, ERenderTargetLoadAction::ELoad);
 	if (SceneTextures.Depth.Target)
 	{
 		PassParameters->PS.RenderTargets.DepthStencil = FDepthStencilBinding(
@@ -517,7 +620,7 @@ void RenderNPRLight(
 
 	// Setup permutation
 	FNPRDeferredLightPS::FPermutationDomain PermutationVector;
-	PermutationVector.Set<FNPRDeferredLightPS::FLightingChannelsDim>(View.bUsesLightingChannels);
+	PermutationVector.Set<FNPRDeferredLightPS::FLightingChannelsDim>(LightingChannelsTexture != nullptr);
 	
 	// Shadow quality from CVar (r.ShadowQuality)
 	// 1: NoFiltering, 2: 1x1 PCF, 3: 3x3 PCF, 4: 5x5 PCF
@@ -597,30 +700,17 @@ void RenderNPRShadow(
 	{
 		FGraphicsPipelineStateInitializer GraphicsPSOInit;
 		RHICmdList.ApplyCachedRenderTargets(GraphicsPSOInit);
-		
-		// Additive blend (adds tint color to SceneColor)
-		GraphicsPSOInit.BlendState = TStaticBlendState<CW_RGBA, BO_Add, BF_One, BF_One, BO_Add, BF_One, BF_One>::GetRHI();
-		GraphicsPSOInit.RasterizerState = TStaticRasterizerState<FM_Solid, CM_None>::GetRHI();
-		GraphicsPSOInit.DepthStencilState = TStaticDepthStencilState<false, CF_Always>::GetRHI();
-		GraphicsPSOInit.PrimitiveType = PT_TriangleList;
-		GraphicsPSOInit.BoundShaderState.VertexDeclarationRHI = GFilterVertexDeclaration.VertexDeclarationRHI;
-		
+		SetupNPRFullscreenAdditivePSOState(GraphicsPSOInit);
+
 		// Vertex shader (fullscreen mode)
 		FNPRDeferredLightVS::FPermutationDomain PermutationVectorVS;
 		PermutationVectorVS.Set<FNPRDeferredLightVS::FRadialLight>(false);
 		TShaderMapRef<FNPRDeferredLightVS> VertexShader(View.ShaderMap, PermutationVectorVS);
-		
+
 		GraphicsPSOInit.BoundShaderState.VertexShaderRHI = VertexShader.GetVertexShader();
 		GraphicsPSOInit.BoundShaderState.PixelShaderRHI = PixelShader.GetPixelShader();
+		ValidateNPRPSOPrecacheState(GraphicsPSOInit);
 
-#if PSO_PRECACHING_VALIDATE
-		if (PSOCollectorStats::IsFullPrecachingValidationEnabled())
-		{
-			static const int32 GlobalPSOCollectorIndex = FGlobalPSOCollectorManager::GetIndex(NPRLightPSOCollectorName);
-			PSOCollectorStats::CheckGlobalGraphicsPipelineStateInCache(GraphicsPSOInit, GlobalPSOCollectorIndex);
-		}
-#endif
-		
 		SetGraphicsPipelineState(RHICmdList, GraphicsPSOInit, 0);
 		
 		RHICmdList.SetViewport(View.ViewRect.Min.X, View.ViewRect.Min.Y, 0.0f, View.ViewRect.Max.X, View.ViewRect.Max.Y, 1.0f);
@@ -901,13 +991,7 @@ void RenderNPRSkyLight(
 	{
 		FGraphicsPipelineStateInitializer GraphicsPSOInit;
 		RHICmdList.ApplyCachedRenderTargets(GraphicsPSOInit);
-
-		// Additive blend (adds ambient + reflection to SceneColor)
-		GraphicsPSOInit.BlendState = TStaticBlendState<CW_RGBA, BO_Add, BF_One, BF_One, BO_Add, BF_One, BF_One>::GetRHI();
-		GraphicsPSOInit.RasterizerState = TStaticRasterizerState<FM_Solid, CM_None>::GetRHI();
-		GraphicsPSOInit.DepthStencilState = TStaticDepthStencilState<false, CF_Always>::GetRHI();
-		GraphicsPSOInit.PrimitiveType = PT_TriangleList;
-		GraphicsPSOInit.BoundShaderState.VertexDeclarationRHI = GFilterVertexDeclaration.VertexDeclarationRHI;
+		SetupNPRFullscreenAdditivePSOState(GraphicsPSOInit);
 
 		FNPRDeferredLightVS::FPermutationDomain PermutationVectorVS;
 		PermutationVectorVS.Set<FNPRDeferredLightVS::FRadialLight>(false);
@@ -915,6 +999,7 @@ void RenderNPRSkyLight(
 
 		GraphicsPSOInit.BoundShaderState.VertexShaderRHI = VertexShader.GetVertexShader();
 		GraphicsPSOInit.BoundShaderState.PixelShaderRHI = PixelShader.GetPixelShader();
+		ValidateNPRPSOPrecacheState(GraphicsPSOInit);
 
 		SetGraphicsPipelineState(RHICmdList, GraphicsPSOInit, 0);
 
@@ -939,180 +1024,116 @@ void RenderNPRSkyLight(
 } // namespace NPRLightRendering
 
 //=============================================================================
-// PSO Precaching for NPR Deferred Light Shaders
-// Collects PSO initializers at level load time to avoid runtime hitches
-// Uses FRegisterGlobalPSOCollectorFunction (same pattern as VolumetricFog.cpp)
+// PSO precaching, as the engine's DeferredLightGlobalPSOCollector: the light pass permutations the current
+// configuration renders with (ShouldPrecachePermutation) in every pipeline state the pass draws them with,
+// plus the shadow color and sky passes. States come from the setup functions the passes use.
 //=============================================================================
 
 void NPRLightGlobalPSOCollector(
-	const FSceneTexturesConfig& SceneTexturesConfig, 
-	int32 GlobalPSOCollectorIndex, 
+	const FSceneTexturesConfig& SceneTexturesConfig,
+	int32 GlobalPSOCollectorIndex,
 	TArray<FPSOPrecacheData>& PSOInitializers)
 {
-	EShaderPlatform ShaderPlatform = SceneTexturesConfig.ShaderPlatform;
+	const EShaderPlatform ShaderPlatform = SceneTexturesConfig.ShaderPlatform;
 	if (!IsFeatureLevelSupported(ShaderPlatform, ERHIFeatureLevel::SM5))
 	{
 		return;
 	}
-	
+
 	FGlobalShaderMap* GlobalShaderMap = GetGlobalShaderMap(ShaderPlatform);
 	if (!GlobalShaderMap)
 	{
 		return;
 	}
-	
-	// Helper lambda to add PSO for a given permutation
-	auto AddPSOInitializer = [&](
-		ENPRLightSourceShape Shape,
-		ENPRShadowType ShadowType,
-		bool bSourceTexture,
-		bool bLightingChannels,
-		int32 ShadowQuality)
+
+	auto AddPSOInitializer = [&](FGraphicsPipelineStateInitializer& GraphicsPSOInit, const FGraphicsPipelineRenderTargetsInfo& RenderTargetsInfo)
 	{
-		// Build permutation
-		FNPRDeferredLightPS::FPermutationDomain PermutationVector;
-		PermutationVector.Set<FNPRDeferredLightPS::FSourceShapeDim>(Shape);
-		PermutationVector.Set<FNPRDeferredLightPS::FShadowTypeDim>(ShadowType);
-		PermutationVector.Set<FNPRDeferredLightPS::FSourceTextureDim>(bSourceTexture);
-		PermutationVector.Set<FNPRDeferredLightPS::FLightingChannelsDim>(bLightingChannels);
-		PermutationVector.Set<FNPRDeferredLightPS::FShadowQualityDim>(ShadowQuality);
-		
-		PermutationVector = FNPRDeferredLightPS::RemapPermutation(PermutationVector);
-		
-		// Get shaders
-		TShaderMapRef<FNPRDeferredLightPS> PixelShader(GlobalShaderMap, PermutationVector);
-		
-		FNPRDeferredLightVS::FPermutationDomain PermutationVectorVS;
-		PermutationVectorVS.Set<FNPRDeferredLightVS::FRadialLight>(Shape != ENPRLightSourceShape::Directional);
-		TShaderMapRef<FNPRDeferredLightVS> VertexShader(GlobalShaderMap, PermutationVectorVS);
-		
-		if (!PixelShader.IsValid() || !VertexShader.IsValid())
-		{
-			return;
-		}
-		
-		const bool bIsDirectional = (Shape == ENPRLightSourceShape::Directional);
-		
-		// Build PSO initializer (same setup as SetupNPRLightGraphicsPSOState)
-		FGraphicsPipelineStateInitializer GraphicsPSOInit;
-		
-		// MRT blend matching the runtime light pass (SetupNPRLightGraphicsPSOState): RT0 SceneColor
-		// additive, RT1 ShadowMask max. Must match or the precached PSO never matches the runtime one.
-		GraphicsPSOInit.BlendState = TStaticBlendState<
-			CW_RGBA, BO_Add, BF_One, BF_One, BO_Add, BF_One, BF_One,  // RT0: SceneColor (additive)
-			CW_RED,  BO_Max, BF_One, BF_One, BO_Max, BF_One, BF_One   // RT1: ShadowMask (max)
-		>::GetRHI();
-		GraphicsPSOInit.PrimitiveType = PT_TriangleList;
-		
-		if (bIsDirectional)
-		{
-			// Fullscreen pass
-			GraphicsPSOInit.BoundShaderState.VertexDeclarationRHI = GFilterVertexDeclaration.VertexDeclarationRHI;
-			GraphicsPSOInit.RasterizerState = TStaticRasterizerState<FM_Solid, CM_None>::GetRHI();
-			GraphicsPSOInit.DepthStencilState = TStaticDepthStencilState<false, CF_Always>::GetRHI();
-		}
-		else
-		{
-			// Radial light geometry pass - cache both inside/outside camera variants
-			GraphicsPSOInit.BoundShaderState.VertexDeclarationRHI = GetVertexDeclarationFVector4();
-			
-			// Camera inside light geometry (backface culling)
-			GraphicsPSOInit.RasterizerState = TStaticRasterizerState<FM_Solid, CM_CCW>::GetRHI();
-			GraphicsPSOInit.DepthStencilState = TStaticDepthStencilState<false, CF_Always>::GetRHI();
-		}
-		
-		GraphicsPSOInit.BoundShaderState.VertexShaderRHI = VertexShader.GetVertexShader();
-		GraphicsPSOInit.BoundShaderState.PixelShaderRHI = PixelShader.GetPixelShader();
-		
-		// Render target info — must match the runtime MRT: RT0 SceneColor (HDR FloatRGBA), RT1 ShadowMask (R8).
-		FGraphicsPipelineRenderTargetsInfo RenderTargetsInfo;
-		RenderTargetsInfo.NumSamples = 1;
-		AddRenderTargetInfo(PF_FloatRGBA, TexCreate_RenderTargetable | TexCreate_ShaderResource, RenderTargetsInfo);  // RT0 SceneColor
-		AddRenderTargetInfo(PF_R8, TexCreate_RenderTargetable | TexCreate_ShaderResource, RenderTargetsInfo);          // RT1 ShadowMask
-		
 		GraphicsPSOInit.StatePrecachePSOHash = RHIComputeStatePrecachePSOHash(GraphicsPSOInit);
 		ApplyTargetsInfo(GraphicsPSOInit, RenderTargetsInfo);
-		
+
 		FPSOPrecacheData PSOPrecacheData;
-		PSOPrecacheData.bRequired = false;  // Background precache, not blocking
+		PSOPrecacheData.bRequired = true;
+		PSOPrecacheData.Priority = EPSOPrecachePriority::High;
 		PSOPrecacheData.Type = FPSOPrecacheData::EType::Graphics;
 		PSOPrecacheData.GraphicsPSOInitializer = GraphicsPSOInit;
 #if PSO_PRECACHING_VALIDATE
 		PSOPrecacheData.PSOCollectorIndex = GlobalPSOCollectorIndex;
 		PSOPrecacheData.VertexFactoryType = nullptr;
 #endif
-		
 		PSOInitializers.Add(MoveTemp(PSOPrecacheData));
-		
-		// For radial lights, also cache camera-outside variant (frontface culling + depth test)
-		if (!bIsDirectional)
-		{
-			FGraphicsPipelineStateInitializer GraphicsPSOInitOutside = GraphicsPSOInit;
-			GraphicsPSOInitOutside.RasterizerState = TStaticRasterizerState<FM_Solid, CM_CW>::GetRHI();
-			GraphicsPSOInitOutside.DepthStencilState = TStaticDepthStencilState<false, CF_DepthNearOrEqual>::GetRHI();
-			GraphicsPSOInitOutside.StatePrecachePSOHash = RHIComputeStatePrecachePSOHash(GraphicsPSOInitOutside);
-			ApplyTargetsInfo(GraphicsPSOInitOutside, RenderTargetsInfo);
-			
-			FPSOPrecacheData PSOPrecacheDataOutside;
-			PSOPrecacheDataOutside.bRequired = false;
-			PSOPrecacheDataOutside.Type = FPSOPrecacheData::EType::Graphics;
-			PSOPrecacheDataOutside.GraphicsPSOInitializer = GraphicsPSOInitOutside;
-#if PSO_PRECACHING_VALIDATE
-			PSOPrecacheDataOutside.PSOCollectorIndex = GlobalPSOCollectorIndex;
-			PSOPrecacheDataOutside.VertexFactoryType = nullptr;
-#endif
-			PSOInitializers.Add(MoveTemp(PSOPrecacheDataOutside));
-		}
 	};
-	
-	// Collect PSOs for common permutations (skip LightingChannels=true and ShadowQuality>2 for faster startup)
-	// These are handled by ShouldPrecachePermutation and will be compiled on-demand if needed
-	
-	// Directional Light permutations
+
+	// SceneColor, as the engine's light passes bind it
+	FGraphicsPipelineRenderTargetsInfo SceneColorTargetsInfo;
+	SceneColorTargetsInfo.NumSamples = 1;
+	AddRenderTargetInfo(SceneTexturesConfig.ColorFormat, SceneTexturesConfig.ColorCreateFlags, SceneColorTargetsInfo);
+
+	// Light passes add the shadow mask and read scene depth (RenderNPRLight)
+	FGraphicsPipelineRenderTargetsInfo LightTargetsInfo = SceneColorTargetsInfo;
+	const FRDGTextureDesc ShadowMaskDesc = NPRLightRendering::GetShadowMaskDesc(FIntPoint(1, 1));
+	AddRenderTargetInfo(ShadowMaskDesc.Format, ShadowMaskDesc.Flags, LightTargetsInfo);
+	SetupDepthStencilInfo(PF_DepthStencil, SceneTexturesConfig.DepthCreateFlags, ERenderTargetLoadAction::ELoad,
+		ERenderTargetLoadAction::ELoad, FExclusiveDepthStencil::DepthRead_StencilWrite, LightTargetsInfo);
+
+	// As the engine collector: a pixel shader whose code is not loaded is skipped rather than loaded here
+	const bool bRequired = false;
+	const EShaderPermutationFlags PermutationFlags = EShaderPermutationFlags::None;
+	FGlobalShaderType& LightShaderType = FNPRDeferredLightPS::GetStaticType();
+	for (int32 PermutationId = 0; PermutationId < LightShaderType.GetPermutationCount(); PermutationId++)
 	{
-		const ENPRLightSourceShape Shape = ENPRLightSourceShape::Directional;
-		
-		// No shadow
-		AddPSOInitializer(Shape, ENPRShadowType::None, false, false, 1);
-		
-		// CSM shadow (quality 1-2)
-		AddPSOInitializer(Shape, ENPRShadowType::Shadow2D, false, false, 1);
-		AddPSOInitializer(Shape, ENPRShadowType::Shadow2D, false, false, 2);
+		if (!LightShaderType.ShouldCompilePermutation(ShaderPlatform, PermutationId, PermutationFlags)
+			|| LightShaderType.ShouldPrecachePermutation(ShaderPlatform, PermutationId, PermutationFlags) != EShaderPermutationPrecacheRequest::Precached)
+		{
+			continue;
+		}
+
+		const TShaderRef<FShader> PixelShader = GlobalShaderMap->GetShader(&LightShaderType, PermutationId);
+		FRHIPixelShader* PixelShaderRHI = PixelShader.IsValid() ? static_cast<FRHIPixelShader*>(PixelShader.GetRHIShaderBase(SF_Pixel, bRequired)) : nullptr;
+		if (!PixelShaderRHI)
+		{
+			continue;
+		}
+
+		const FNPRDeferredLightPS::FPermutationDomain PermutationVector(PermutationId);
+		const bool bIsDirectional = PermutationVector.Get<FNPRDeferredLightPS::FSourceShapeDim>() == ENPRLightSourceShape::Directional;
+
+		FNPRDeferredLightVS::FPermutationDomain PermutationVectorVS;
+		PermutationVectorVS.Set<FNPRDeferredLightVS::FRadialLight>(!bIsDirectional);
+		TShaderMapRef<FNPRDeferredLightVS> VertexShader(GlobalShaderMap, PermutationVectorVS);
+
+		// Radial lights: camera inside or outside the bounding geometry, each with and without reversed
+		// culling. The directional pass draws without culling or depth test: one state.
+		const int32 NumStates = bIsDirectional ? 1 : 4;
+		for (int32 StateIndex = 0; StateIndex < NumStates; StateIndex++)
+		{
+			const bool bCameraInsideLightGeometry = (StateIndex & 1) != 0;
+			const bool bReverseCulling = (StateIndex & 2) != 0;
+
+			FGraphicsPipelineStateInitializer GraphicsPSOInit;
+			SetupNPRLightGraphicsPSOState(bIsDirectional, bCameraInsideLightGeometry, bReverseCulling, GraphicsPSOInit);
+			GraphicsPSOInit.BoundShaderState.VertexShaderRHI = VertexShader.GetVertexShader();
+			GraphicsPSOInit.BoundShaderState.PixelShaderRHI = PixelShaderRHI;
+			AddPSOInitializer(GraphicsPSOInit, LightTargetsInfo);
+		}
 	}
-	
-	// Point/Spot Light permutations (Capsule shape)
+
+	// Shadow color and sky passes: fullscreen, SceneColor only
+	FNPRDeferredLightVS::FPermutationDomain FullscreenPermutationVectorVS;
+	FullscreenPermutationVectorVS.Set<FNPRDeferredLightVS::FRadialLight>(false);
+	TShaderMapRef<FNPRDeferredLightVS> FullscreenVertexShader(GlobalShaderMap, FullscreenPermutationVectorVS);
+
+	auto AddFullscreenAdditivePSO = [&](FRHIPixelShader* PixelShaderRHI)
 	{
-		const ENPRLightSourceShape Shape = ENPRLightSourceShape::Capsule;
-		
-		// No shadow
-		AddPSOInitializer(Shape, ENPRShadowType::None, false, false, 1);
-		
-		// Point cubemap shadow (quality 1-2)
-		AddPSOInitializer(Shape, ENPRShadowType::PointCubemap, false, false, 1);
-		AddPSOInitializer(Shape, ENPRShadowType::PointCubemap, false, false, 2);
-		
-		// 2D shadow (spot light, quality 1-2)
-		AddPSOInitializer(Shape, ENPRShadowType::Shadow2D, false, false, 1);
-		AddPSOInitializer(Shape, ENPRShadowType::Shadow2D, false, false, 2);
-	}
-	
-	// Rect Light permutations
-	{
-		const ENPRLightSourceShape Shape = ENPRLightSourceShape::Rect;
-		
-		// No shadow, with/without source texture
-		AddPSOInitializer(Shape, ENPRShadowType::None, false, false, 1);
-		AddPSOInitializer(Shape, ENPRShadowType::None, true, false, 1);
-		
-		// 2D shadow (quality 1-2), with/without source texture
-		AddPSOInitializer(Shape, ENPRShadowType::Shadow2D, false, false, 1);
-		AddPSOInitializer(Shape, ENPRShadowType::Shadow2D, false, false, 2);
-		AddPSOInitializer(Shape, ENPRShadowType::Shadow2D, true, false, 1);
-		AddPSOInitializer(Shape, ENPRShadowType::Shadow2D, true, false, 2);
-	}
+		FGraphicsPipelineStateInitializer GraphicsPSOInit;
+		SetupNPRFullscreenAdditivePSOState(GraphicsPSOInit);
+		GraphicsPSOInit.BoundShaderState.VertexShaderRHI = FullscreenVertexShader.GetVertexShader();
+		GraphicsPSOInit.BoundShaderState.PixelShaderRHI = PixelShaderRHI;
+		AddPSOInitializer(GraphicsPSOInit, SceneColorTargetsInfo);
+	};
+	AddFullscreenAdditivePSO(TShaderMapRef<FNPRDeferredShadowPS>(GlobalShaderMap).GetPixelShader());
+	AddFullscreenAdditivePSO(TShaderMapRef<FNPRSkyLightPS>(GlobalShaderMap).GetPixelShader());
 }
 
-// Register PSO collector - called automatically at module startup
 FRegisterGlobalPSOCollectorFunction RegisterNPRLightPSOCollector(
-	&NPRLightGlobalPSOCollector, 
+	&NPRLightGlobalPSOCollector,
 	NPRLightPSOCollectorName);
