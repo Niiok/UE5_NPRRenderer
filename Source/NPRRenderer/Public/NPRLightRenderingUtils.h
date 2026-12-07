@@ -13,6 +13,7 @@
 #include "LightSceneInfo.h"
 #include "ShadowRendering.h"  // For FProjectedShadowInfo
 #include "ScreenSpaceRayTracing.h"  // For ESSRQuality
+#include "VolumetricCloudRendering.h"  // For FLightCloudTransmittanceParameters
 
 //=============================================================================
 // NPR_CSM_BLEND_CASCADES: the engine's cascade fade regions (FShadowCascadeSettings::FadePlane*):
@@ -179,13 +180,22 @@ namespace NPRLightRenderingUtils
 {
 	bool ShouldRenderLight(const FLightSceneInfo* LightSceneInfo, const FViewInfo& View, bool bOffscreen = false);
 
-	// Depth bounds test for radial light passes, as the engine's SetupLightGraphicsPSOState
+	// Depth bounds test for the NPR passes, as the engine's SetupLightGraphicsPSOState
 	// (GSupportsDepthBoundsTest && r.AllowDepthBoundsTest)
 	bool UseDepthBoundsTest();
 
 	// Replicate CalculateLightNearFarDepthFromBounds (static in LightRendering.cpp): device depth range of
 	// the light's bounding sphere along the view direction
 	void CalculateLightNearFarDepthFromBounds(const FViewInfo& View, const FSphere& LightBounds, float& NearDepth, float& FarDepth);
+
+	// Replicate SetupLightCloudTransmittanceParameters (VolumetricCloudRendering.cpp, not exported): the cloud shadow
+	// map of an atmosphere directional light that casts cloud shadows on surfaces. Returns whether it applies.
+	bool SetupLightCloudTransmittanceParameters(FRDGBuilder& GraphBuilder, const FScene* Scene, const FViewInfo& View,
+		const FLightSceneInfo* LightSceneInfo, FLightCloudTransmittanceParameters& OutParameters);
+
+	// Replicate IsLightAtmospherePerPixelTransmittanceEnabled (SkyAtmosphereRendering.cpp, not exported): an
+	// atmosphere directional light with per-pixel atmosphere transmittance
+	bool IsLightAtmospherePerPixelTransmittanceEnabled(const FScene* Scene, const FViewInfo& View, const FLightSceneInfo* LightSceneInfo);
 
 	// Replicate ScreenSpaceRayTracing::ShouldRenderScreenSpaceReflections (not exported): the engine's choice of
 	// SSR for the view (show flag, reflection method, r.SSR.Quality, post process SSR intensity)

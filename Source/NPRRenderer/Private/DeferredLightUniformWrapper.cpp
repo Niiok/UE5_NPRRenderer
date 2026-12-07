@@ -72,7 +72,13 @@ FDeferredLightUniformWrapper GetDeferredLightParametersWrapper(
 	FLightRenderParameters LightParameters;
 	LightSceneInfo.Proxy->GetLightShaderParameters(LightParameters, LightFlags);
 	LightParameters.MakeShaderParameters(View.ViewMatrices, View.GetLastEyeAdaptationExposure(), Out.LightParameters);
-	
+
+	// No IES profile with the TexturedLightProfiles show flag off, as the engine's IES permutation
+	if (!View.Family->EngineShowFlags.TexturedLightProfiles)
+	{
+		Out.LightParameters.IESAtlasIndex = INDEX_NONE;
+	}
+
 	// Distance fade
 	// Note: IsPrecomputedLightingValid() is not exported, using simplified logic
 	const bool bPrecomputedLightingValid = !LightSceneInfo.Proxy->HasStaticShadowing();
@@ -116,7 +122,7 @@ FDeferredLightUniformWrapper GetDeferredLightParametersWrapper(
 	Out.ContactShadowLength = 0;
 	Out.ContactShadowCastingIntensity = 1.0f;
 	Out.ContactShadowNonCastingIntensity = 0.0f;
-	if (ContactShadowsCVar && ContactShadowsCVar->GetValueOnRenderThread() != 0)
+	if (ContactShadowsCVar && ContactShadowsCVar->GetValueOnRenderThread() != 0 && View.Family->EngineShowFlags.ContactShadows)
 	{
 		float CSLength = LightSceneInfo.Proxy->GetContactShadowLength();
 		bool bLengthInWS = LightSceneInfo.Proxy->IsContactShadowLengthInWS();

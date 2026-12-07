@@ -7,6 +7,8 @@
 #include "ScenePrivate.h"
 #include "SceneManagement.h"  // For FLightRenderParameters
 #include "HAL/IConsoleManager.h"
+#include "ReadOnlyCVARCache.h"  // For FReadOnlyCVARCache::SupportSkyAtmosphere
+#include "SystemTextures.h"  // For GSystemTextures
 #include "Rendering/NaniteStreamingManager.h"  // Nanite::GStreamingManager
 
 //=============================================================================
@@ -456,6 +458,48 @@ static FAutoConsoleVariableSink CVarSinkNPRAllowDepthBoundsTest(FConsoleCommandD
 bool NPRLightRenderingUtils::UseDepthBoundsTest()
 {
 	return GSupportsDepthBoundsTest && GNPRAllowDepthBoundsTest != 0;
+}
+
+bool NPRLightRenderingUtils::SetupLightCloudTransmittanceParameters(FRDGBuilder& GraphBuilder, const FScene* Scene,
+	const FViewInfo& View, const FLightSceneInfo* LightSceneInfo, FLightCloudTransmittanceParameters& OutParameters)
+{
+	OutParameters.CloudShadowmapSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+
+	const FVolumetricCloudRenderSceneInfo* CloudInfo = Scene ? Scene->GetVolumetricCloudSceneInfo() : nullptr;
+	for (int32 LightIndex = 0; CloudInfo && LightSceneInfo && LightIndex < NUM_ATMOSPHERE_LIGHTS; LightIndex++)
+	{
+		const FLightSceneInfo* AtmosphereLight = Scene->AtmosphereLights[LightIndex];
+		const float CloudShadowStrength = AtmosphereLight ? AtmosphereLight->Proxy->GetCloudShadowOnSurfaceStrength() : 0.0f;
+		if (AtmosphereLight == LightSceneInfo && View.VolumetricCloudShadowRenderTarget[LightIndex] && CloudShadowStrength > 0.0f)
+		{
+			const FVolumetricCloudCommonShaderParameters& CloudParameters = CloudInfo->GetVolumetricCloudCommonShaderParameters();
+			OutParameters.CloudShadowmapTexture = View.VolumetricCloudShadowRenderTarget[LightIndex];
+			OutParameters.CloudShadowmapFarDepthKm = CloudParameters.CloudShadowmapFarDepthKm[LightIndex].X;
+			OutParameters.CloudShadowmapTranslatedWorldToLightClipMatrix = CloudParameters.CloudShadowmapTranslatedWorldToLightClipMatrix[LightIndex];
+			OutParameters.CloudShadowmapStrength = CloudShadowStrength;
+			return true;
+		}
+	}
+
+	OutParameters.CloudShadowmapTexture = GSystemTextures.GetBlackDummy(GraphBuilder);
+	OutParameters.CloudShadowmapFarDepthKm = 1.0f;
+	OutParameters.CloudShadowmapTranslatedWorldToLightClipMatrix = FMatrix44f::Identity;
+	OutParameters.CloudShadowmapStrength = 0.0f;
+	return false;
+}
+
+bool NPRLightRenderingUtils::IsLightAtmospherePerPixelTransmittanceEnabled(const FScene* Scene, const FViewInfo& View,
+	const FLightSceneInfo* LightSceneInfo)
+{
+	// ShouldRenderSkyAtmosphere (SkyAtmosphereRendering.cpp, not exported), then the light must be an atmosphere light
+	static const TConsoleVariableData<int32>* CVarSkyAtmosphere = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.SkyAtmosphere"));
+	if (!Scene || !LightSceneInfo || !Scene->HasSkyAtmosphere() || !View.Family->EngineShowFlags.Atmosphere
+		|| !FReadOnlyCVARCache::SupportSkyAtmosphere() || CVarSkyAtmosphere->GetValueOnRenderThread() <= 0)
+	{
+		return false;
+	}
+	return (Scene->AtmosphereLights[0] == LightSceneInfo || Scene->AtmosphereLights[1] == LightSceneInfo)
+		&& LightSceneInfo->Proxy->GetUsePerPixelAtmosphereTransmittance();
 }
 
 // r.SSR.Quality (TAutoConsoleVariable in ScreenSpaceRayTracing.cpp), read on the render thread as the engine does

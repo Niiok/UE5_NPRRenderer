@@ -61,7 +61,6 @@ class FNPRDeferredLightPS : public FGlobalShader
 	// Permutation dimensions
 	class FSourceShapeDim : SHADER_PERMUTATION_ENUM_CLASS("LIGHT_SOURCE_SHAPE", ENPRLightSourceShape);
 	class FSourceTextureDim : SHADER_PERMUTATION_BOOL("USE_SOURCE_TEXTURE");
-	class FLightingChannelsDim : SHADER_PERMUTATION_BOOL("USE_LIGHTING_CHANNELS");
 	// Shadow quality permutation: 1=NoFiltering, 2=1x1 PCF, 3=3x3 PCF, 4=5x5 PCF
 	class FShadowQualityDim : SHADER_PERMUTATION_RANGE_INT("SHADOW_QUALITY", 1, 4);
 	// Shadow type permutation: None/PointCubemap/Shadow2D — replaces runtime bUsePointLightShadow
@@ -70,7 +69,6 @@ class FNPRDeferredLightPS : public FGlobalShader
 	using FPermutationDomain = TShaderPermutationDomain<
 		FSourceShapeDim,
 		FSourceTextureDim,
-		FLightingChannelsDim,
 		FShadowQualityDim,
 		FShadowTypeDim
 	>;
@@ -82,12 +80,13 @@ class FNPRDeferredLightPS : public FGlobalShader
 		SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FSceneTextureUniformParameters, SceneTextures)
 		SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FDeferredLightUniformWrapper, DeferredLightUniforms)
 		
-		// Lighting channels texture
+		// The engine light shader's runtime switches (UBERSHADER in NPRLightPixelShader.usf): lighting channels,
+		// and for directional lights the atmosphere transmittance and the cloud shadow
+		SHADER_PARAMETER(uint32, bLightingChannelEnabled)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint>, LightingChannelsTexture)
-		
-		// IES Profile (currently unused - USE_IES_PROFILE=0)
-		// SHADER_PARAMETER_TEXTURE(Texture2D, IESTexture)
-		// SHADER_PARAMETER_SAMPLER(SamplerState, IESSampler)
+		SHADER_PARAMETER(uint32, bAtmosphereTransmittanceEnabled)
+		SHADER_PARAMETER(uint32, bCloudShadowEnabled)
+		SHADER_PARAMETER_STRUCT_INCLUDE(FLightCloudTransmittanceParameters, CloudShadow)
 		
 		// === Additional parameters below (shadow + NPR) ===
 		// Active parameters depend on NPR_SHADOW_TYPE permutation:
@@ -176,31 +175,24 @@ class FNPRDeferredLightPS : public FGlobalShader
 		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
 	}
 
-	// Precached: the permutations the current configuration renders with. Lighting channels and the other
-	// shadow qualities compile when first used (NotPrecached keeps them valid at runtime).
+	// Precached: the permutations the current configuration renders with. The other shadow qualities compile
+	// when first used (NotPrecached keeps them valid at runtime).
 	static EShaderPermutationPrecacheRequest ShouldPrecachePermutation(const FGlobalShaderPermutationParameters& Parameters);
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
 	{
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
 		
-		// Required defines (matching engine's DeferredLightPixelShaders.usf)
-		OutEnvironment.SetDefine(TEXT("SUPPORT_CONTACT_SHADOWS"), 0);
+		// Defines of the engine's DeferredLightPixelShaders.usf the NPR pass does not permute: no hair, transmission or
+		// virtual shadow map mask. Its IES, atmosphere, cloud and ubershader switches are set in NPRLightPixelShader.usf.
 		OutEnvironment.SetDefine(TEXT("NON_DIRECTIONAL_DIRECT_LIGHTING"), 0);
 		OutEnvironment.SetDefine(TEXT("USE_HAIR_LIGHTING"), 0);
-		OutEnvironment.SetDefine(TEXT("USE_ATMOSPHERE_TRANSMITTANCE"), 0);
-		OutEnvironment.SetDefine(TEXT("USE_CLOUD_TRANSMITTANCE"), 0);
 		OutEnvironment.SetDefine(TEXT("USE_VIRTUAL_SHADOW_MAP_MASK"), 0);
 		OutEnvironment.SetDefine(TEXT("USE_ADAPTIVE_VOLUMETRIC_SHADOW_MAP"), 0);
 		OutEnvironment.SetDefine(TEXT("SHADING_PATH_DEFERRED"), 1);
-		OutEnvironment.SetDefine(TEXT("ALLOW_STATIC_LIGHTING"), 1);
-		
-		// Features not yet implemented in NPR — hardcoded off (no permutation dimension)
-		OutEnvironment.SetDefine(TEXT("USE_IES_PROFILE"), 0);
 		OutEnvironment.SetDefine(TEXT("USE_TRANSMISSION"), 0);
 		
-		// Note: LIGHT_SOURCE_SHAPE, USE_SOURCE_TEXTURE, USE_LIGHTING_CHANNELS,
-		//       SHADOW_QUALITY, NPR_SHADOW_TYPE are set by permutation dimensions
+		// Note: LIGHT_SOURCE_SHAPE, USE_SOURCE_TEXTURE, SHADOW_QUALITY, NPR_SHADOW_TYPE are set by permutation dimensions
 		
 		// Engine cascade fade regions (NPRLightRenderingUtils.h); the C++ side fills the fade params
 		OutEnvironment.SetDefine(TEXT("NPR_CSM_BLEND_CASCADES"), NPR_CSM_BLEND_CASCADES);

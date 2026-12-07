@@ -59,6 +59,11 @@ void FNPRSceneViewExtension::PreRenderView_RenderThread(FRDGBuilder& GraphBuilde
 {
 	if (!bEnabled) return;
 
+	// The NPR light pass reads at most four CSM cascades, as the engine's forward shading does. With the view limited
+	// to four (before the engine sets up its shadows), a light with more cascades splits its whole shadow distance into
+	// four instead of rendering cascades no pass reads.
+	InView.MaxShadowCascades = FMath::Min(InView.MaxShadowCascades, GMaxForwardShadowCascades);
+
 	// The engine's sky terms stay on for translucency and fog. On opaque surfaces it applies a movable sky light in
 	// its reflection pass, which does not run under NPR, so RenderNPRSkyLight is their only sky. A stationary sky
 	// light is applied in the opaque deferred base pass instead (FScene::ShouldRenderSkylightInBasePass, cached with

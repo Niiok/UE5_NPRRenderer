@@ -13,11 +13,21 @@
 //=============================================================================
 // NPR BRDF - Toon shading with shadow bands + PBR Specular
 //
-// Diffuse:  engine DiffuseColor, modulated by the toon shadow bands.
+// Diffuse:  engine Lambert (DiffuseColor / PI), modulated by the toon shadow bands.
 // Specular: Engine's GGX identical to DefaultLitBxDF (SpecularGGX + energy conservation).
 //           shadowMask applied to specular inside BxDF (accumulator omits it).
 // Caller must NOT multiply by Shadow.SurfaceShadow again.
 //=============================================================================
+
+//=============================================================================
+// Whether NPRLitBxDF reads the shadow (Shadow.SurfaceShadow) of an NPR pixel: only above a shadow threshold of 0.
+// The light pass skips the shadow lookup and shadow terms where it does not.
+//=============================================================================
+
+bool NPRUsesShadow(FGBufferData GBuffer)
+{
+    return DecodeNPR(GBuffer.Metallic) > 0.0;
+}
 
 //=============================================================================
 // Core NPR BxDF (replaces engine's IntegrateBxDF base overload from ShadingModels.ush)
@@ -42,12 +52,11 @@ FDirectLighting NPRLitBxDF(FGBufferData GBuffer, half3 N, half3 V, half3 L, floa
     // Diffuse: Toon Shadow Bands
     //=========================================================================
 
-    // Surface Shadow
-    // threshold < 0.5 : CSM is disabled (only show complete shadow)
-    // threshold >= 0.5 : CSM is enabled (show partial shadow)
+    // Surface shadow: the light's shadow and N.L, sharp or smooth by the softness. Off at a shadow threshold of 0
+    // (NPRUsesShadow).
     float surfaceShadow = 1.0;
     BRANCH
-    if (shadowThreshold > 0.0)
+    if (NPRUsesShadow(GBuffer))
     {
         float csmSmooth = min(smoothstep(0.1, 0.5, NoL),  Shadow.SurfaceShadow);
         float csmSharp =  min(step(0.1, NoL), step(NoL, Shadow.SurfaceShadow));
@@ -68,7 +77,9 @@ FDirectLighting NPRLitBxDF(FGBufferData GBuffer, half3 N, half3 V, half3 L, floa
     // Output shadow mask for MRT (Max blend: any light illuminating removes tint)
     OutShadowMask = shadowMask;
 
-    float3 litColor = GBuffer.DiffuseColor * AreaLight.FalloffColor;
+    // Energy normalized as the engine's DefaultLitBxDF (Diffuse_Lambert), so NPR and PBR pixels respond
+    // alike to light intensity: the lit toon band equals Lambert at N.L = 1.
+    float3 litColor = Diffuse_Lambert(GBuffer.DiffuseColor) * AreaLight.FalloffColor;
 
     // Match the engine's local-light distance falloff.  Toon banding replaces
     // the engine's Lambert NoL term, but it must not discard capsule/point

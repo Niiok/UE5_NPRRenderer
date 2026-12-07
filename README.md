@@ -21,16 +21,18 @@ The engine's `RenderLights()` pass does not run; the plugin renders each visible
 
 ## Direct Lighting
 
-Direct lighting uses a deferred light shader with `FDeferredLightData` and `DeferredLightUniforms`. Shader permutations account for light shape, shadow type, rect-light source textures, lighting channels, and shadow quality.
+Direct lighting uses a deferred light shader with `FDeferredLightData` and `DeferredLightUniforms`. Shader permutations account for light shape, shadow type, rect-light source textures, and shadow quality. The shader includes the engine's deferred light shader (`DeferredLightPixelShaders.usf`) and follows it at runtime, as its ubershader does: lighting channels, contact shadows, IES profiles, and for directional lights per-pixel atmosphere transmittance and cloud shadows. Light functions do not apply: the engine applies them through its light function atlas or its screen shadow mask, both out of a view extension's reach (UE 5.8).
 
 | Light type | Rendering |
 | --- | --- |
-| Directional Light | Fullscreen deferred pass with up to four CSM cascades, faded and filtered as the engine's shadow projection does |
+| Directional Light | Fullscreen deferred pass with up to four CSM cascades, faded and filtered as the engine's shadow projection does. As in the engine's forward shading, the view renders at most four: a light with more splits its shadow distance into four |
 | Point Light | Light-volume deferred pass with one-pass cubemap shadows |
 | Spot Light | Light-volume deferred pass with 2D shadows |
 | Rect Light | Light-volume deferred pass with source textures and one-pass cubemap shadows (the engine renders rect light shadows as cubemaps) |
 
-Light-volume passes use the engine's depth bounds test (`r.AllowDepthBoundsTest`), so pixels outside the light's depth range are rejected before the pixel shader runs. Shadows fade with the engine's per-view shadow fade; a shadow that has faded out renders its light unshadowed.
+The toon diffuse is normalized as the engine's Lambert (`DiffuseColor / π`) for every light type, so the lit band of an NPR surface matches a PBR surface at N·L = 1 under the same light.
+
+The passes use the engine's depth bounds test (`r.AllowDepthBoundsTest`): light-volume passes reject the pixels outside the light's depth range, and the fullscreen passes (directional lights, shadow color, sky) reject the sky as the engine's reflection pass does, before the pixel shader reads the GBuffer. The light pass looks shadows up itself, so only where the lighting reads them: not outside a local light's range, and not on NPR pixels with a shadow threshold of 0. Shadows fade with the engine's per-view shadow fade; a shadow that has faded out renders its light unshadowed.
 
 ### Lighting Channels
 
@@ -38,7 +40,7 @@ When the view has primitives outside the default lighting channel, the engine's 
 
 ### PSO Precaching
 
-Graphics PSOs for the light, shadow, and sky passes are precached at startup for the current configuration: no lighting channels and the shadow quality of `r.ShadowQuality`. Lighting-channel permutations and other shadow qualities compile when first used.
+Graphics PSOs for the light, shadow, and sky passes are precached at startup for the current configuration: the shadow quality of `r.ShadowQuality`. Other shadow qualities compile when first used.
 
 ## Shadow Compositing
 
