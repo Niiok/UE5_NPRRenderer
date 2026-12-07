@@ -25,7 +25,7 @@ Direct lighting uses a deferred light shader with `FDeferredLightData` and `Defe
 
 | Light type | Rendering |
 | --- | --- |
-| Directional Light | Fullscreen deferred pass with up to four CSM cascades |
+| Directional Light | Fullscreen deferred pass with up to four CSM cascades, faded and filtered as the engine's shadow projection does |
 | Point Light | Light-volume deferred pass with one-pass cubemap shadow support |
 | Spot Light | Light-volume deferred pass with 2D-shadow support |
 | Rect Light | Light-volume deferred pass with source-texture and 2D-shadow support |
@@ -41,6 +41,14 @@ ShadowColor * (1 - ShadowMask)
 ```
 
 The fullscreen shadow pass uses additive blending, so this output is added to `SceneColor`. Fully lit pixels do not add a shadow color.
+
+## Directional Shadows
+
+CSM filtering follows the engine's deferred shadow projection: the same PCF kernel, transition scale and receiver bias (`r.Shadow.CSMReceiverBias`), and the same cascade fade regions (blend into the next cascade, fade out at the end of the last one). Cascade selection and the translated world → shadow matrices follow the engine's forward CSM.
+
+### Normal Offset
+
+CSM lookups are moved along the surface normal by the smallest distance that keeps the PCF kernel behind the receiver. This removes the per-facet self-shadow stripes that curved meshes get at grazing light angles, where the engine's slope bias is clamped (or, for Nanite casters, absent). `r.NPR.Shadow.NormalOffsetScale` controls it (`0` = engine behaviour, `1` = default). See [Docs/CSM_Normal_Offset.md](Docs/CSM_Normal_Offset.md).
 
 ## Light Grid and Forward Light Data
 

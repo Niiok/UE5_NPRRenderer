@@ -14,18 +14,9 @@
 #include "ShadowRendering.h"  // For FProjectedShadowInfo
 
 //=============================================================================
-// NPR_USE_RECEIVER_BIAS: NoL-based TransitionScale modulation
-// Engine ignores this (SHADING_PATH_DEFERRED=0 in ShadowProjectionPixelShader.usf)
-// Set to 1 to enable NPR-specific behavior, 0 to match engine (disabled)
-//=============================================================================
-#ifndef NPR_USE_RECEIVER_BIAS
-#define NPR_USE_RECEIVER_BIAS 0
-#endif
-
-//=============================================================================
-// NPR_CSM_BLEND_CASCADES: Cascade blending in fade regions
-// Costs ~4 extra Gather ops in blend regions, but eliminates visible cascade seams
-// Set to 1 to enable (default), 0 to disable for performance
+// NPR_CSM_BLEND_CASCADES: the engine's cascade fade regions (FShadowCascadeSettings::FadePlane*):
+// blend into the next cascade, and fade out to unshadowed at the end of the last one.
+// A second PCF lookup only in blend regions. 1 = engine behaviour (default), 0 = hard cascade seams
 //=============================================================================
 #ifndef NPR_CSM_BLEND_CASCADES
 #define NPR_CSM_BLEND_CASCADES 1
@@ -198,30 +189,32 @@ namespace NPRLightRenderingUtils
 	const FProjectedShadowInfo* GetFirstWholeSceneShadowForLight(
 		const FVisibleLightInfo& VisibleLightInfo);
 	
-	// Get all CSM cascades for directional light, sorted by cascade index
-	// Returns number of cascades found (up to MaxCascades)
+	// Get the CSM cascades of a directional light rendered for View, sorted by cascade index
+	// Returns number of cascades found (up to 4)
 	int32 GetAllWholeSceneDirectionalShadows(
+		const FViewInfo& View,
 		const FVisibleLightInfo& VisibleLightInfo,
 		TArray<const FProjectedShadowInfo*, TInlineAllocator<4>>& OutCascades);
-	
+
 	//=========================================================================
 	// Replicated engine functions that are not exported with RENDERER_API
 	//=========================================================================
-	
-	// Replicate FProjectedShadowInfo::GetScreenToShadowMatrix (not exported)
-	// Returns the matrix that transforms screen position (with ViewZ as Z) to shadow space
-	// Same as engine's ShadowProjectionPixelShader.usf approach
-	FMatrix GetScreenToShadowMatrix(const FProjectedShadowInfo* ShadowInfo, const FViewInfo& View);
-	
-#if NPR_USE_RECEIVER_BIAS
+
+	// FProjectedShadowInfo::GetWorldToShadowMatrix (not exported) from translated world space, as the
+	// engine's forward CSM setup builds it (LightGridInjection.cpp): xy = shadow atlas UV, z = normalized depth
+	FMatrix GetTranslatedWorldToShadowMatrix(const FProjectedShadowInfo* ShadowInfo, const FViewInfo& View);
+
 	// Replicate FProjectedShadowInfo::GetShaderReceiverDepthBias (not exported)
-	// Returns the receiver depth bias based on light type
-	// Note: Engine ignores this (SHADING_PATH_DEFERRED=0 in shadow projection shader)
+	// Min of the NoL lerp that softens the PCF transition at grazing angles (0: most bias, 1: none)
 	float GetShaderReceiverDepthBias(const FProjectedShadowInfo* ShadowInfo);
-#endif
 	
 	// Replicate FProjectedShadowInfo::ComputeTransitionSize (not exported)
 	// Returns the soft PCF transition size for shadow depth comparison
 	// SoftTransitionScale = 1.0f / ComputeTransitionSize()
 	float ComputeTransitionSize(const FProjectedShadowInfo* ShadowInfo);
+
+	// Whether Nanite meshes are drawn into the non-virtual shadow maps of this view family, as decided in
+	// FSceneRenderer::RenderShadowDepthMapAtlases (inline there). Nanite::EmitShadowMap writes their
+	// depth with the constant bias only, without the slope bias.
+	bool AreNaniteShadowCastersDrawn(const FViewInfo& View);
 }

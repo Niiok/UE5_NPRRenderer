@@ -89,10 +89,10 @@ float GetExposure()
 // Branching is compile-time via NPR_SHADOW_TYPE permutation:
 //   0 = No shadow → returns (1,1,1,1), all shadow code stripped
 //   1 = Point cubemap → CubemapHardwarePCF, result in .zw
-//   2 = 2D ManualPCF → CSM/Spot via ScreenToShadowMatrix, result in .xy or .zw
+//   2 = 2D ManualPCF → CSM/Spot via translated world → shadow matrices, result in .xy or .zw
 //=============================================================================
 
-float4 GetLightAttenuationFromShadow(in FInputParams InputParams, float SceneDepth, float3 TranslatedWorldPosition, float3 WorldNormal)
+float4 GetLightAttenuationFromShadow(float SceneDepth, float3 TranslatedWorldPosition, float3 WorldNormal)
 {
     float4 LightAttenuation = float4(1, 1, 1, 1);
     
@@ -106,22 +106,17 @@ float4 GetLightAttenuationFromShadow(in FInputParams InputParams, float SceneDep
     LightAttenuation = float4(1, 1, Shadow, Shadow);
 
 #elif NPR_SHADOW_TYPE == 2
-    // 2D shadow (Spot single-matrix or Directional CSM)
+    // 2D shadow (Spot single shadow map or Directional CSM)
+    // Surface -> light, as the engine's projection (LightDirection = -Proxy->GetDirection())
     #if LIGHT_SOURCE_SHAPE > 0
-        // Spot light: direction from light to surface
         float3 LightDirection = normalize(DeferredLightUniforms.TranslatedWorldPosition - TranslatedWorldPosition);
-#else
-        // Directional light: fixed direction
-        float3 LightDirection = -DeferredLightUniforms.Direction;
+    #else
+        // DeferredLightUniforms.Direction already points toward the light (-Proxy->GetDirection())
+        float3 LightDirection = DeferredLightUniforms.Direction;
     #endif
-        float NoL = saturate(dot(WorldNormal, LightDirection));
-        
-        ResolvedView = ResolveView();
-        float2 ScreenUV = InputParams.PixelPos * ResolvedView.BufferSizeAndInvSize.zw;
-        float2 ScreenXY = (ScreenUV - ResolvedView.ScreenPositionScaleBias.wz) / ResolvedView.ScreenPositionScaleBias.xy;
-    float4 ShadowScreenPosition = float4(GetScreenPositionForProjectionType(ScreenXY, SceneDepth), SceneDepth, 1);
+    float NoL = saturate(dot(WorldNormal, LightDirection));
 
-    float Shadow = ComputeDirectionalLightShadow(ShadowScreenPosition, SceneDepth, NoL);
+    float Shadow = Compute2DShadow(TranslatedWorldPosition, WorldNormal, SceneDepth, NoL);
 
     #if LIGHT_SOURCE_SHAPE > 0
         // Spot (radial): CW_BA blend in engine → only .z/.w written
@@ -334,7 +329,7 @@ void MainPS(
         float SurfaceShadow = 0.0f;  // Default to shadow (Max blend: light contribution will brighten)
 
         // NPR: Shadow computed inline instead of reading from engine's shadow projection buffer
-        float4 LightAttenuation = GetLightAttenuationFromShadow(InputParams, SceneDepth, DerivedParams.TranslatedWorldPosition, ScreenSpaceData.GBuffer.WorldNormal);
+        float4 LightAttenuation = GetLightAttenuationFromShadow(SceneDepth, DerivedParams.TranslatedWorldPosition, ScreenSpaceData.GBuffer.WorldNormal);
 
         // NPR lighting (identical flow to engine's GetDynamicLighting, only BxDF replaced)
         float4 Radiance = NPRGetDynamicLighting(

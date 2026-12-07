@@ -7,6 +7,7 @@
 #include "ScenePrivate.h"
 #include "SceneManagement.h"  // For FLightRenderParameters
 #include "HAL/IConsoleManager.h"
+#include "Rendering/NaniteStreamingManager.h"  // Nanite::GStreamingManager
 
 //=============================================================================
 // Shader Implementation
@@ -469,22 +470,26 @@ const FProjectedShadowInfo* NPRLightRenderingUtils::GetFirstWholeSceneShadowForL
 }
 
 //=============================================================================
-// GetAllWholeSceneDirectionalShadows - Get all CSM cascades sorted by index
-// Returns cascades in order from nearest (cascade 0) to farthest
+// GetAllWholeSceneDirectionalShadows - CSM cascades of View, nearest (cascade 0) first
 //=============================================================================
 
 int32 NPRLightRenderingUtils::GetAllWholeSceneDirectionalShadows(
+	const FViewInfo& View,
 	const FVisibleLightInfo& VisibleLightInfo,
 	TArray<const FProjectedShadowInfo*, TInlineAllocator<4>>& OutCascades)
 {
 	OutCascades.Reset();
-	
-	// Collect all whole-scene directional shadows (CSM cascades)
-	TArray<const FProjectedShadowInfo*, TInlineAllocator<4>> TempCascades;
-	
-	for (int32 ShadowIndex = 0; ShadowIndex < VisibleLightInfo.ShadowsToProject.Num(); ShadowIndex++)
+
+	for (const FProjectedShadowInfo* ProjectedShadowInfo : VisibleLightInfo.ShadowsToProject)
 	{
-		FProjectedShadowInfo* ProjectedShadowInfo = VisibleLightInfo.ShadowsToProject[ShadowIndex];
+		// Cascades are rendered per view; stereo views may share the primary view's (same test as the
+		// engine's forward CSM setup in LightGridInjection.cpp)
+		if (ProjectedShadowInfo->DependentView
+			&& ProjectedShadowInfo->DependentView != &View
+			&& ProjectedShadowInfo->DependentView != View.GetPrimaryView())
+		{
+			continue;
+		}
 
 		if (ProjectedShadowInfo->bAllocated
 			&& ProjectedShadowInfo->bWholeSceneShadow
@@ -492,69 +497,46 @@ int32 NPRLightRenderingUtils::GetAllWholeSceneDirectionalShadows(
 			&& !ProjectedShadowInfo->bRayTracedDistanceField
 			&& ProjectedShadowInfo->CascadeSettings.ShadowSplitIndex >= 0)  // Valid CSM cascade
 		{
-			TempCascades.Add(ProjectedShadowInfo);
+			OutCascades.Add(ProjectedShadowInfo);
 		}
 	}
-	
-	// Sort by cascade index (nearest first)
-	// Note: TArray::Sort with pointers dereferences them, so lambda receives references
-	TempCascades.Sort([](const FProjectedShadowInfo& A, const FProjectedShadowInfo& B)
+
+	// TArray::Sort dereferences pointers, so the predicate receives references
+	OutCascades.Sort([](const FProjectedShadowInfo& A, const FProjectedShadowInfo& B)
 	{
 		return A.CascadeSettings.ShadowSplitIndex < B.CascadeSettings.ShadowSplitIndex;
 	});
-	
-	// Copy to output (up to 4 cascades)
-	const int32 MaxCascades = 4;
-	for (int32 i = 0; i < TempCascades.Num() && i < MaxCascades; i++)
+
+	// The shader holds 4 cascades
+	if (OutCascades.Num() > 4)
 	{
-		OutCascades.Add(TempCascades[i]);
+		OutCascades.SetNum(4);
 	}
-	
 	return OutCascades.Num();
 }
 
 //=============================================================================
-// GetScreenToShadowMatrix - ScreenPosition to Shadow UV
-// Same as engine's FProjectedShadowInfo::GetScreenToShadowMatrix
-// Shader must use ScreenPosition for transformation
+// GetTranslatedWorldToShadowMatrix - translated world position -> shadow atlas UV and depth
+// FProjectedShadowInfo::GetWorldToShadowMatrix preceded by translated world -> world, as the engine's
+// forward CSM setup (LightGridInjection.cpp). The two translations are combined in double precision so
+// the float matrix only carries the camera-relative offset.
 //=============================================================================
 
-FMatrix NPRLightRenderingUtils::GetScreenToShadowMatrix(const FProjectedShadowInfo* ShadowInfo, const FViewInfo& View)
+FMatrix NPRLightRenderingUtils::GetTranslatedWorldToShadowMatrix(const FProjectedShadowInfo* ShadowInfo, const FViewInfo& View)
 {
-	if (!ShadowInfo)
-	{
-		return FMatrix::Identity;
-	}
-	
 	const FIntPoint ShadowBufferResolution = ShadowInfo->GetShadowBufferResolution();
 	const float InvBufferResolutionX = 1.0f / (float)ShadowBufferResolution.X;
 	const float ShadowResolutionFractionX = 0.5f * (float)ShadowInfo->ResolutionX * InvBufferResolutionX;
 	const float InvBufferResolutionY = 1.0f / (float)ShadowBufferResolution.Y;
 	const float ShadowResolutionFractionY = 0.5f * (float)ShadowInfo->ResolutionY * InvBufferResolutionY;
-	
-	// ViewDependentTransform: ScreenPosition -> WorldPosition
-	// Same as engine's ShadowRendering.cpp line 1727-1736
-	FMatrix ViewDependentTransform =
-		// Z of the position being transformed is actually view space Z, 
-		// Transform it into post projection space by applying the projection matrix,
-		// Which is the required space before applying View.InvTranslatedViewProjectionMatrix
-		View.ViewMatrices.GetScreenToClipMatrix() *
-		// Transform the post projection space position into translated world space
-		// Translated world space is normal world space translated to the view's origin, 
-		// Which prevents floating point imprecision far from the world origin.
-		View.ViewMatrices.GetInvTranslatedViewProjectionMatrix() *
-		FTranslationMatrix(-View.ViewMatrices.GetPreViewTranslation());
-	
-	// ShadowMapDependentTransform: WorldPosition -> Shadow UV
-	// Same as engine's ShadowRendering.cpp line 1738-1756
-	FMatrix ShadowMapDependentTransform =
-		// Translate to the origin of the shadow's translated world space
-		FTranslationMatrix(ShadowInfo->PreShadowTranslation) *
-		// Transform into the shadow's post projection space
-		// This has to be the same transform used to render the shadow depths
+
+	return
+		// Translated world (camera) -> the shadow's translated world
+		FTranslationMatrix(ShadowInfo->PreShadowTranslation - View.ViewMatrices.GetPreViewTranslation()) *
+		// The shadow's post projection space; the same transform that rendered the shadow depths
 		FMatrix(ShadowInfo->TranslatedWorldToClipInnerMatrix) *
-		// Scale and translate x and y to be texture coordinates into the ShadowInfo's rectangle in the shadow depth buffer
-		// Normalize z by MaxSubjectDepth, as was done when writing shadow depths
+		// x and y to texture coordinates of this shadow's rectangle in the atlas, z normalized by
+		// MaxSubjectDepth as the shadow depths were written
 		FMatrix(
 			FPlane(ShadowResolutionFractionX, 0, 0, 0),
 			FPlane(0, -ShadowResolutionFractionY, 0, 0),
@@ -563,136 +545,92 @@ FMatrix NPRLightRenderingUtils::GetScreenToShadowMatrix(const FProjectedShadowIn
 				(ShadowInfo->X + ShadowInfo->BorderSize) * InvBufferResolutionX + ShadowResolutionFractionX,
 				(ShadowInfo->Y + ShadowInfo->BorderSize) * InvBufferResolutionY + ShadowResolutionFractionY,
 				0,
-				1
-			)
-		);
-	
-	return ViewDependentTransform * ShadowMapDependentTransform;
+				1));
 }
 
 //=============================================================================
-// Helper to get engine CVar values
-// Used by ComputeTransitionSize and GetShaderReceiverDepthBias
+// Engine shadow CVars, read like the engine reads them (render-thread value). Looked up once; the
+// function-local statics are thread-safe and the variables live as long as the console manager.
 //=============================================================================
-static float GetEngineCVarFloat(const TCHAR* CVarName, float DefaultValue)
+
+static float GetEngineCVarOnRenderThread(const TConsoleVariableData<float>* CVar, float DefaultValue)
 {
-	// No caching: a shared static cache would be a render-thread data race, and FindConsoleVariable is a
-	// cheap hash lookup called at most per-shadow.
-	const IConsoleVariable* CVar = IConsoleManager::Get().FindConsoleVariable(CVarName);
-	return CVar ? CVar->GetFloat() : DefaultValue;
+	return CVar ? CVar->GetValueOnRenderThread() : DefaultValue;
 }
 
 //=============================================================================
-// GetShaderReceiverDepthBias - Replicated from ShadowRendering.cpp
-// FProjectedShadowInfo::GetShaderReceiverDepthBias is not exported with RENDERER_API
-// Uses engine's CVars directly (r.Shadow.CSMReceiverBias, etc.)
-// Note: Engine ignores this (SHADING_PATH_DEFERRED=0 in ShadowProjectionPixelShader.usf)
+// AreNaniteShadowCastersDrawn - the condition of FSceneRenderer::RenderShadowDepthMapAtlases
 //=============================================================================
-#if NPR_USE_RECEIVER_BIAS
+
+bool NPRLightRenderingUtils::AreNaniteShadowCastersDrawn(const FViewInfo& View)
+{
+	static const TConsoleVariableData<int32>* CVarNaniteShadows = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.Shadow.Nanite"));
+
+	return UseNanite(View.GetShaderPlatform())
+		&& View.Family->EngineShowFlags.NaniteMeshes
+		&& (CVarNaniteShadows ? CVarNaniteShadows->GetValueOnRenderThread() != 0 : true)
+		&& Nanite::GStreamingManager.HasResourceEntries();
+}
+
+//=============================================================================
+// GetShaderReceiverDepthBias - FProjectedShadowInfo::GetShaderReceiverDepthBias (not exported)
+// The engine's deferred shadow projection uses it (SHADING_PATH_DEFERRED is 1 for every PC shader)
+//=============================================================================
+
 float NPRLightRenderingUtils::GetShaderReceiverDepthBias(const FProjectedShadowInfo* ShadowInfo)
 {
-	if (!ShadowInfo)
+	static const TConsoleVariableData<float>* CVarCSMReceiverBias = IConsoleManager::Get().FindTConsoleVariableDataFloat(TEXT("r.Shadow.CSMReceiverBias"));
+	static const TConsoleVariableData<float>* CVarRectLightReceiverBias = IConsoleManager::Get().FindTConsoleVariableDataFloat(TEXT("r.Shadow.RectLightReceiverBias"));
+	static const TConsoleVariableData<float>* CVarSpotLightReceiverBias = IConsoleManager::Get().FindTConsoleVariableDataFloat(TEXT("r.Shadow.SpotLightReceiverBias"));
+
+	float ShadowReceiverBias = 1;
+	switch (ShadowInfo->GetLightSceneInfo().Proxy->GetLightType())
 	{
-		return 0.0f;
+	case LightType_Directional	: ShadowReceiverBias = GetEngineCVarOnRenderThread(CVarCSMReceiverBias, 0.9f); break;
+	case LightType_Rect			: ShadowReceiverBias = GetEngineCVarOnRenderThread(CVarRectLightReceiverBias, 0.3f); break;
+	case LightType_Spot			: ShadowReceiverBias = GetEngineCVarOnRenderThread(CVarSpotLightReceiverBias, 0.5f); break;
+	case LightType_Point		: ShadowReceiverBias = ShadowInfo->GetShaderSlopeDepthBias(); break;
 	}
-	
-	float ShadowReceiverBias = 0.0f;
-	
-	// Access the light type through GetLightSceneInfo() which is public
-	// Explicit cast required as GetLightType() returns uint8 (same as engine's VolumeLighting.cpp)
-	const ELightComponentType LightType = (ELightComponentType)ShadowInfo->GetLightSceneInfo().Proxy->GetLightType();
-	
-	// Use engine's CVars directly (same as ShadowRendering.cpp line 1970-1977)
-	switch (LightType)
-	{
-		case LightType_Directional:
-			// Engine default: 0.9f (ShadowRendering.cpp line 74-77)
-			ShadowReceiverBias = GetEngineCVarFloat(TEXT("r.Shadow.CSMReceiverBias"), 0.9f);
-			break;
-		case LightType_Rect:
-			// Engine default: 0.0f
-			ShadowReceiverBias = GetEngineCVarFloat(TEXT("r.Shadow.RectLightReceiverBias"), 0.0f);
-			break;
-		case LightType_Spot:
-			// Engine default: 0.0f
-			ShadowReceiverBias = GetEngineCVarFloat(TEXT("r.Shadow.SpotLightReceiverBias"), 0.0f);
-			break;
-		case LightType_Point:
-			// Point lights use slope depth bias as receiver bias (same as engine)
-			ShadowReceiverBias = ShadowInfo->GetShaderSlopeDepthBias();
-			break;
-		default:
-			ShadowReceiverBias = 0.0f;
-			break;
-	}
-	
-	// Return the min lerp value for depth biasing
-	// 0 : max bias when NoL == 0
-	// 1 : no bias
-	// Same as engine's ShadowRendering.cpp line 1980-1983
+
+	// Min lerp value for depth biasing. 0: max bias when NoL == 0, 1: no bias
 	return 1.0f - FMath::Clamp(ShadowReceiverBias, 0.0f, 1.0f);
 }
-#endif // NPR_USE_RECEIVER_BIAS
 
 //=============================================================================
-// ComputeTransitionSize - Replicated from ShadowRendering.cpp
-// FProjectedShadowInfo::ComputeTransitionSize is not exported with RENDERER_API
-// Uses engine CVars directly: r.Shadow.CSMDepthBias, r.Shadow.TransitionScale
+// ComputeTransitionSize - FProjectedShadowInfo::ComputeTransitionSize (not exported)
+// SoftTransitionScale = 1 / ComputeTransitionSize()
 //=============================================================================
 
 float NPRLightRenderingUtils::ComputeTransitionSize(const FProjectedShadowInfo* ShadowInfo)
 {
-	if (!ShadowInfo)
-	{
-		return 1.0f;
-	}
-	
+	static const TConsoleVariableData<float>* CVarCSMShadowDepthBias = IConsoleManager::Get().FindTConsoleVariableDataFloat(TEXT("r.Shadow.CSMDepthBias"));
+	static const TConsoleVariableData<float>* CVarShadowTransitionScale = IConsoleManager::Get().FindTConsoleVariableDataFloat(TEXT("r.Shadow.TransitionScale"));
+	static const TConsoleVariableData<float>* CVarSpotLightShadowTransitionScale = IConsoleManager::Get().FindTConsoleVariableDataFloat(TEXT("r.Shadow.SpotLightTransitionScale"));
+
+	const FLightSceneProxy* Proxy = ShadowInfo->GetLightSceneInfo().Proxy;
+	const ELightComponentType LightType = (ELightComponentType)Proxy->GetLightType();
+	const bool bIsWholeScenePointLightShadow = ShadowInfo->bWholeSceneShadow && (LightType == LightType_Point || LightType == LightType_Rect);
+	const bool bIsWholeSceneDirectionalShadow = ShadowInfo->bWholeSceneShadow && ShadowInfo->CascadeSettings.ShadowSplitIndex >= 0 && ShadowInfo->bDirectionalLight;
+
+	// Same branches and order as the engine
+	const float ScaleTransitionSize = 2.0f * Proxy->GetUserShadowBias() / (ShadowInfo->bDirectionalLight
+		? GetEngineCVarOnRenderThread(CVarShadowTransitionScale, 60.0f)
+		: GetEngineCVarOnRenderThread(CVarSpotLightShadowTransitionScale, 60.0f));
+
 	float TransitionSize = 1.0f;
-	
-	const FLightSceneInfo* LightSceneInfo = &ShadowInfo->GetLightSceneInfo();
-	const FLightSceneProxy* Proxy = LightSceneInfo ? LightSceneInfo->Proxy : nullptr;
-	const float UserShadowBias = Proxy ? Proxy->GetUserShadowBias() : 1.0f;
-	
-	// Check if this is a whole-scene directional shadow (CSM)
-	// Same logic as engine's IsWholeSceneDirectionalShadow() - includes bDirectionalLight check
-	const bool bIsWholeSceneDirectionalShadow = 
-		ShadowInfo->bWholeSceneShadow && 
-		ShadowInfo->CascadeSettings.ShadowSplitIndex >= 0 &&
-		ShadowInfo->bDirectionalLight;
-	
-	// Check if this is a whole-scene point light shadow
-	// Same logic as engine's IsWholeScenePointLightShadow()
-	const bool bIsWholeScenePointLightShadow = 
-		ShadowInfo->bWholeSceneShadow && 
-		(ShadowInfo->CascadeSettings.ShadowSplitIndex == INDEX_NONE) && 
-		ShadowInfo->bOnePassPointLightShadow;
-	
 	if (bIsWholeScenePointLightShadow)
 	{
-		// Point/Spot lights use fixed transition scale
-		// TransitionSize = 1/CVarShadowTransitionScale * 2 * UserShadowBias
-		// Use engine's r.Shadow.TransitionScale (default 60.0f)
-		const float ShadowTransitionScale = GetEngineCVarFloat(TEXT("r.Shadow.TransitionScale"), 60.0f);
-		TransitionSize = (1.0f / ShadowTransitionScale) * 2.0f * UserShadowBias;
+		TransitionSize = ScaleTransitionSize;
 	}
 	else if (bIsWholeSceneDirectionalShadow)
 	{
-		// CSM uses depth-range-based transition (same as engine ShadowRendering.cpp line 1932-1937)
+		// The z range is adjusted, so adjust here as well
 		const float DepthRange = ShadowInfo->MaxSubjectZ - ShadowInfo->MinSubjectZ;
 		if (DepthRange > KINDA_SMALL_NUMBER)
 		{
-			// Use engine's r.Shadow.CSMDepthBias (default 10.0f)
-			const float CSMShadowDepthBias = GetEngineCVarFloat(TEXT("r.Shadow.CSMDepthBias"), 10.0f);
-			TransitionSize = CSMShadowDepthBias / DepthRange;
-			
-			// WorldSpaceTexelScale = ShadowBounds.W / ResolutionX
-			const float WorldSpaceTexelScale = ShadowInfo->ShadowBounds.W / (float)ShadowInfo->ResolutionX;
-			
-			// Engine line 1936: TransitionSize *= WorldSpaceTexelScale;
-			// Note: CascadeBiasDistribution is used in UpdateShaderDepthBias (DepthBias), NOT here
-			TransitionSize *= WorldSpaceTexelScale;
-			
-			TransitionSize *= UserShadowBias;
+			const float WorldSpaceTexelScale = ShadowInfo->ShadowBounds.W / ShadowInfo->ResolutionX;
+			TransitionSize = GetEngineCVarOnRenderThread(CVarCSMShadowDepthBias, 10.0f) / DepthRange
+				* WorldSpaceTexelScale * Proxy->GetUserShadowBias();
 		}
 	}
 	else if (ShadowInfo->bPreShadow)
@@ -702,15 +640,11 @@ float NPRLightRenderingUtils::ComputeTransitionSize(const FProjectedShadowInfo* 
 	}
 	else
 	{
-		// Per-object shadows - same logic as engine line 1946-1949
-		const float ShadowTransitionScale = ShadowInfo->bDirectionalLight
-			? GetEngineCVarFloat(TEXT("r.Shadow.TransitionScale"), 60.0f)
-			: GetEngineCVarFloat(TEXT("r.Shadow.SpotLightTransitionScale"), 60.0f);
-		TransitionSize = (1.0f / ShadowTransitionScale) * 2.0f * UserShadowBias;
+		// Spot and per-object shadows
+		TransitionSize = ScaleTransitionSize;
 	}
-	
-	// Ensure TransitionSize is non-zero to prevent shader divide by zero
-	// Same as engine line 1952-1954
+
+	// Keep 1 / TransitionSize finite
 	const float MinTransitionSize = 0.00001f;
 	return FMath::Max(TransitionSize, MinTransitionSize);
 }

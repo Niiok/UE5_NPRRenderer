@@ -65,156 +65,136 @@ float ComputePointLightShadow(float3 TranslatedWorldPosition, float3 LightTransl
 
 #if NPR_SHADOW_TYPE == 2
 //=============================================================================
-// 2D Shadow (CSM / Spot) Parameters & Calculation
+// 2D Shadow: directional CSM (up to 4 cascades) or a spot light's single shadow map (cascade 0)
 // Active ONLY for this permutation — stripped from Point/None variants
-// Spot uses NumCSMCascades=1 with a single matrix (CSMScreenToShadowMatrix0)
+// Data layout and cascade lookup follow the engine's forward CSM (ForwardShadowingCommon.ush):
+// per-cascade arrays indexed by cascade, translated world -> shadow matrices.
 //=============================================================================
 
 uint NumCSMCascades;
-float4x4 CSMScreenToShadowMatrix0;
-float4x4 CSMScreenToShadowMatrix1;
-float4x4 CSMScreenToShadowMatrix2;
-float4x4 CSMScreenToShadowMatrix3;
+float4 CSMCascadeEndDepth;                  // SplitFar per cascade; unused cascades FLT_MAX
+float4x4 CSMTranslatedWorldToShadow[4];
+float4 CSMCascadeParams[4];                 // x: 1 / transition size, y: texel size x normal offset scale,
+                                            // z: fade plane offset, w: 1 / fade plane length (0 = no fade)
 
-float4x4 GetCSMScreenToShadowMatrix(uint CascadeIdx)
-{
-    float4x4 Matrices[4] = { 
-        CSMScreenToShadowMatrix0, 
-        CSMScreenToShadowMatrix1, 
-        CSMScreenToShadowMatrix2, 
-        CSMScreenToShadowMatrix3 
-    };
-    return Matrices[min(CascadeIdx, 3u)];
-}
-
-float4 CSMSoftTransitionScale;
-float4 CSMCascadeEndDepth;
-
-// NPR_USE_RECEIVER_BIAS: NoL-based TransitionScale modulation
-// Engine ignores this (SHADING_PATH_DEFERRED=0 in ShadowProjectionPixelShader.usf)
-// Set to 1 to enable, 0 to match engine behavior (disabled)
-#ifndef NPR_USE_RECEIVER_BIAS
-#define NPR_USE_RECEIVER_BIAS 0
-#endif
-
-#if NPR_USE_RECEIVER_BIAS
-// CSMReceiverBias: Single float — same CVar (r.Shadow.CSMReceiverBias) for all cascades
+// Receiver bias: min of the NoL lerp on the PCF transition scale (engine GetShaderReceiverDepthBias)
 float CSMReceiverBias;
+
+//=============================================================================
+// CSM receiver normal offset
+//
+// The engine's CSM caster slope bias stops growing at tan = r.Shadow.ShadowMaxSlopeScaleDepthBias
+// (45 deg by default), while the depth a PCF tap sees on a sloped receiver keeps growing with tan.
+// Past ~68 deg (5x5 PCF, default biases) taps fall in front of the receiver: self-shadowing that,
+// on curved meshes, differs per facet and shows as stripes.
+//
+// Moving the lookup point by v adds (v.N)/(N.L) of depth margin, so for a given |v| the normal
+// direction gives the most margin (Cauchy-Schwarz). The smallest offset along N that keeps every
+// tap of an axis-aligned PCF box of half width r behind a planar receiver is
+//   d = r*t*(|N.U| + |N.V|) - b0*(N.L) - b1*min(sin, m*(N.L))
+// t: world size of one shadow-map texel, U/V: shadow-map axes, b0/b1/m: the caster bias the
+// engine already applied (constant, slope, slope clamp), in world units. Nanite casters get no
+// slope bias (Nanite::EmitShadowMap adds b0 only), so b1 is 0 while Nanite draws the shadow maps.
+// The lookup moves sideways by at most r*t*sqrt(2), i.e. inside the PCF footprint.
+//
+// The engine sets b0 and b1 in proportion to t (UpdateShaderDepthBias, default
+// CascadeBiasDistribution = 1), so d = t * D with D in texels the same for every cascade.
+// D is computed once per pixel; each cascade only scales by its t.
+//=============================================================================
+
+float4 CSMNormalOffsetAxisU;       // xyz: U, w: b0 / t
+float4 CSMNormalOffsetAxisV;       // xyz: V, w: b1 / t (0 with Nanite casters)
+float CSMNormalOffsetMaxSlope;     // m
+
+// Half width in texels of the ManualPCF footprint for each SHADOW_QUALITY (ShadowFilteringCommon.ush)
+#if SHADOW_QUALITY >= 4
+	#define NPR_PCF_HALF_WIDTH 2.5f    // Manual5x5PCF
+#elif SHADOW_QUALITY == 3
+	#define NPR_PCF_HALF_WIDTH 1.5f    // Manual3x3PCF
+#else
+	#define NPR_PCF_HALF_WIDTH 0.5f    // Manual1x1PCF / ManualNoFiltering
 #endif
 
-#if NPR_CSM_BLEND_CASCADES
-// CSMFadeRegionFraction: Single float — fraction of cascade length for fade region
-// Same approach as engine's CascadeTransitionFraction (DirectionalLightComponent.cpp:923)
-float CSMFadeRegionFraction;
-#endif
-
-float GetCSMSoftTransitionScale(uint i) { return CSMSoftTransitionScale[i]; }
-float GetCSMCascadeEndDepth(uint i)     { return CSMCascadeEndDepth[i]; }
-#if NPR_USE_RECEIVER_BIAS
-float GetCSMReceiverBias(uint i)        { return CSMReceiverBias; }  // Same value for all cascades
-#endif
-
-#if NPR_CSM_BLEND_CASCADES
-// Derive FadePlaneOffset and FadeLength from CSMCascadeEndDepth × CSMFadeRegionFraction
-// Same calculation as engine: FadeLength = CascadeLength × Fraction
-float2 GetCSMFadePlaneParams(uint CascadeIndex)
+// D in texels (t = 1). N must be unit length: sin is taken from N.L.
+float GetCSMNormalOffsetInTexels(float3 N, float NoL)
 {
-    float CascadeEnd = GetCSMCascadeEndDepth(CascadeIndex);
-    float CascadeStart = (CascadeIndex == 0) ? 0.0 : GetCSMCascadeEndDepth(CascadeIndex - 1);
-    float CascadeLength = CascadeEnd - CascadeStart;
-    
-    float FadeLength = CascadeLength * CSMFadeRegionFraction;
-    float FadePlaneOffset = CascadeEnd - FadeLength;
-    
-    return float2(FadePlaneOffset, FadeLength);
+    float Footprint = NPR_PCF_HALF_WIDTH * (abs(dot(N, CSMNormalOffsetAxisU.xyz)) + abs(dot(N, CSMNormalOffsetAxisV.xyz)));
+    float SinTheta = sqrt(saturate(1.0f - NoL * NoL));
+    float CasterBias = CSMNormalOffsetAxisU.w * NoL + CSMNormalOffsetAxisV.w * min(SinTheta, CSMNormalOffsetMaxSlope * NoL);
+    return max(Footprint - CasterBias, 0.0f);
 }
-#endif
 
-float SampleCascadeShadow(uint CascadeIdx, float4 ScreenPosition, float NoL)
+// Shadow of one cascade, post-processed like the engine's projection (each cascade before blending)
+float Sample2DShadow(uint CascadeIndex, float3 TranslatedWorldPosition, float TransitionScale)
 {
-    float4x4 CascadeMatrix = GetCSMScreenToShadowMatrix(CascadeIdx);
-    float CascadeTransitionScale = GetCSMSoftTransitionScale(CascadeIdx);
-
-    float4 ShadowPos = mul(ScreenPosition, CascadeMatrix);
-    float ShadowZ = 1 - ShadowPos.z;
-    ShadowPos.xyz /= ShadowPos.w;
-    float PixelDepth = min(ShadowZ, 0.99999f);
+    float4 ShadowPosition = mul(float4(TranslatedWorldPosition, 1), CSMTranslatedWorldToShadow[CascadeIndex]);
+    // Depth is taken before the divide, as the engine projection does
+    float ShadowZ = 1 - ShadowPosition.z;
+#if LIGHT_SOURCE_SHAPE > 0
+    // Spot: perspective projection. Directional CSM is orthographic (w = 1).
+    ShadowPosition.xy /= ShadowPosition.w;
+#endif
 
     FPCFSamplerSettings Settings;
     Settings.ShadowDepthTexture = ShadowDepthTexture;
     Settings.ShadowDepthTextureSampler = ShadowDepthTextureSampler;
     Settings.ShadowBufferSize = ShadowBufferSize;
-
-#if NPR_USE_RECEIVER_BIAS
-    // NoL-modulated TransitionScale (engine code exists but is disabled)
-    float CascadeReceiverBias = GetCSMReceiverBias(CascadeIdx);
-    Settings.TransitionScale = CascadeTransitionScale * lerp(CascadeReceiverBias, 1.0f, NoL);
-#else
-    // Engine behavior: SHADING_PATH_DEFERRED=0 → ReceiverBias ignored
-    Settings.TransitionScale = CascadeTransitionScale;
-#endif
-    Settings.SceneDepth = PixelDepth;
+    Settings.TransitionScale = TransitionScale;
+    Settings.SceneDepth = min(ShadowZ, 0.99999f);
     Settings.bSubsurface = false;
     Settings.bTreatMaxDepthUnshadowed = false;
     Settings.DensityMulConstant = 0;
     Settings.ProjectionDepthBiasParameters = 0;
 
-    return ManualPCF(ShadowPos.xy, Settings);
+    return ApplyShadowPostProcessing(ManualPCF(ShadowPosition.xy, Settings));
 }
 
-float ComputeDirectionalLightShadow(float4 ScreenPosition, float SceneDepth, float NoL)
+// Softer transition at grazing angles, as the engine's deferred shadow projection (acts as a receiver bias)
+float GetCSMTransitionScale(float4 CascadeParams, float NoL)
 {
-    BRANCH if (NumCSMCascades == 0)
+    return CascadeParams.x * lerp(CSMReceiverBias, 1.0f, NoL);
+}
+
+float Compute2DShadow(float3 TranslatedWorldPosition, float3 WorldNormal, float SceneDepth, float NoL)
+{
+#if LIGHT_SOURCE_SHAPE == 0
+    // Cascade selection as the engine's GetForwardLightingCascadeIndex. Unused cascades end at FLT_MAX,
+    // so an index of NumCSMCascades means past the CSM range: no shadow data, unshadowed.
+    float4 Count = float4(SceneDepth.xxxx >= CSMCascadeEndDepth);
+    uint CascadeIndex = uint(Count.x + Count.y + Count.z + Count.w);
+    BRANCH if (CascadeIndex >= NumCSMCascades)
     {
         return 1.0f;
     }
 
-    // Select cascade based on view-space depth
-    uint CascadeIndex = NumCSMCascades - 1;
-    UNROLL
-    for (uint i = 0; i < 4; i++)
-    {
-        if (i < NumCSMCascades && SceneDepth < GetCSMCascadeEndDepth(i))
-        {
-            CascadeIndex = i;
-            break;
-        }
-    }
+    // Receiver normal offset in texels, once per pixel; each cascade scales it by its texel size
+    float3 NormalOffsetPerTexel = WorldNormal * GetCSMNormalOffsetInTexels(WorldNormal, NoL);
 
-    // Past the last cascade's far split there is no shadow data — leave unshadowed (engine emits 1.0
-    // beyond the CSM range; sampling the last cascade with out-of-range UVs would smear a shadow band).
-    if (SceneDepth >= GetCSMCascadeEndDepth(NumCSMCascades - 1))
-    {
-        return 1.0f;
-    }
-
-    // Sample and post-process current cascade (engine processes each cascade BEFORE blending)
-    float DynamicShadowFactor = SampleCascadeShadow(CascadeIndex, ScreenPosition, NoL);
-    DynamicShadowFactor = ApplyShadowPostProcessing(DynamicShadowFactor);
+    float4 CascadeParams = CSMCascadeParams[CascadeIndex];
+    float Shadow = Sample2DShadow(CascadeIndex,
+        TranslatedWorldPosition + NormalOffsetPerTexel * CascadeParams.y, GetCSMTransitionScale(CascadeParams, NoL));
 
 #if NPR_CSM_BLEND_CASCADES
-    // Cascade blending in fade region
-    // Engine renders far→near and blends PROCESSED values via hardware alpha blend
-    float2 FadeParams = GetCSMFadePlaneParams(CascadeIndex);
-    float FadePlaneOffset = FadeParams.x;
-    float FadeLength = FadeParams.y;
-
-    BRANCH if (FadeLength > 0 && CascadeIndex + 1 < NumCSMCascades)
+    // Fade region at the end of the cascade: blend toward the next cascade (engine blends processed values)
+    float BlendFactor = saturate((SceneDepth - CascadeParams.z) * CascadeParams.w);
+    BRANCH if (BlendFactor > 0)
     {
-        float BlendFactor = saturate((SceneDepth - FadePlaneOffset) / FadeLength);
-
-        if (BlendFactor > 0)
+        float NextShadow = 1.0f;  // past the last cascade: fade out
+        uint NextIndex = CascadeIndex + 1;
+        BRANCH if (NextIndex < NumCSMCascades)
         {
-            // Sample and post-process next cascade BEFORE blending (same as engine)
-            float NextCascadeShadow = SampleCascadeShadow(CascadeIndex + 1, ScreenPosition, NoL);
-            NextCascadeShadow = ApplyShadowPostProcessing(NextCascadeShadow);
-
-            // Blend already-processed values (matches engine hardware alpha blend)
-            DynamicShadowFactor = lerp(DynamicShadowFactor, NextCascadeShadow, BlendFactor);
+            float4 NextParams = CSMCascadeParams[NextIndex];
+            NextShadow = Sample2DShadow(NextIndex,
+                TranslatedWorldPosition + NormalOffsetPerTexel * NextParams.y, GetCSMTransitionScale(NextParams, NoL));
         }
+        Shadow = lerp(Shadow, NextShadow, BlendFactor);
     }
 #endif
 
-    return DynamicShadowFactor;
+    return Shadow;
+#else
+    // Spot: one shadow map, no cascades
+    return Sample2DShadow(0, TranslatedWorldPosition, GetCSMTransitionScale(CSMCascadeParams[0], NoL));
+#endif
 }
 #endif // NPR_SHADOW_TYPE == 2

@@ -102,36 +102,32 @@ class FNPRDeferredLightPS : public FGlobalShader
 		// .x:DepthBias, .y:SlopeDepthBias, .z:MaxSlopeDepthBias
 		SHADER_PARAMETER(FVector3f, PointLightDepthBias)
 		
-		// Directional light CSM shadow - Multi-cascade support
-		// Uses ScreenToShadowMatrix approach (same as engine's shadow projection shader)
+		// 2D shadow map: directional CSM (up to 4 cascades) or spot light (cascade 0 only).
+		// Laid out like the engine's forward CSM data (FForwardDirectionalLightShadowMapParameters): per-cascade
+		// arrays the shader indexes by cascade, read straight from the constant buffer.
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, ShadowDepthTexture)
 		SHADER_PARAMETER_SAMPLER(SamplerState, ShadowDepthTextureSampler)
-		
-		// CSM Multi-Cascade Parameters (up to 4 cascades)
-		// NumCSMCascades: Number of active CSM cascades (0 = no CSM shadow)
-		SHADER_PARAMETER(uint32, NumCSMCascades)
-		// CSMScreenToShadowMatrix: transforms (ScreenX, ScreenY, ViewZ, 1) to shadow space for each cascade
-		// Note: Using individual matrices instead of array for reliable shader binding
-		SHADER_PARAMETER(FMatrix44f, CSMScreenToShadowMatrix0)
-		SHADER_PARAMETER(FMatrix44f, CSMScreenToShadowMatrix1)
-		SHADER_PARAMETER(FMatrix44f, CSMScreenToShadowMatrix2)
-		SHADER_PARAMETER(FMatrix44f, CSMScreenToShadowMatrix3)
-		// CSMSoftTransitionScale: 1.0f / TransitionSize for each cascade (PCF softness), packed in float4
-		SHADER_PARAMETER(FVector4f, CSMSoftTransitionScale)
-		// CSMCascadeEndDepth: View-space depth at which each cascade ends (SplitFar), packed in float4
-		SHADER_PARAMETER(FVector4f, CSMCascadeEndDepth)
-#if NPR_USE_RECEIVER_BIAS
-		// CSMReceiverBias: ReceiverDepthBias from r.Shadow.CSMReceiverBias CVar (same for all cascades)
-		SHADER_PARAMETER(float, CSMReceiverBias)
-#endif
-#if NPR_CSM_BLEND_CASCADES
-		// CSMFadeRegionFraction: Fraction of cascade length for fade region (same for all cascades)
-		// FadeLength = CascadeLength × Fraction, same as engine's CascadeTransitionFraction
-		SHADER_PARAMETER(float, CSMFadeRegionFraction)
-#endif
-		// Common CSM parameters (shared across cascades)
-		// ShadowBufferSize: xy = resolution, zw = 1/resolution (CSM atlas size)
+		// xy = shadow atlas resolution, zw = 1 / resolution
 		SHADER_PARAMETER(FVector4f, ShadowBufferSize)
+		// Number of valid cascades (spot: 1)
+		SHADER_PARAMETER(uint32, NumCSMCascades)
+		// View depth at which each cascade ends (SplitFar); unused cascades FLT_MAX
+		SHADER_PARAMETER(FVector4f, CSMCascadeEndDepth)
+		// Translated world -> shadow atlas UV and normalized depth, as the engine's forward CSM
+		SHADER_PARAMETER_ARRAY(FMatrix44f, CSMTranslatedWorldToShadow, [4])
+		// x: 1 / soft transition size (PCF), y: world size of one texel x r.NPR.Shadow.NormalOffsetScale,
+		// z: fade plane offset, w: 1 / fade plane length (0 = no fade into the next cascade)
+		SHADER_PARAMETER_ARRAY(FVector4f, CSMCascadeParams, [4])
+		// CSM receiver normal offset (see GetCSMNormalOffsetInTexels in NPRShadowUtils.ush).
+		// xyz: shadow-map u axis in world space, w: engine depth bias in texels
+		SHADER_PARAMETER(FVector4f, CSMNormalOffsetAxisU)
+		// xyz: shadow-map v axis in world space, w: engine slope bias in texels
+		SHADER_PARAMETER(FVector4f, CSMNormalOffsetAxisV)
+		// Engine slope bias clamp (r.Shadow.ShadowMaxSlopeScaleDepthBias)
+		SHADER_PARAMETER(float, CSMNormalOffsetMaxSlope)
+		// Engine receiver bias (GetShaderReceiverDepthBias): the PCF transition scale is multiplied by
+		// lerp(CSMReceiverBias, 1, NoL), as the engine's deferred shadow projection does
+		SHADER_PARAMETER(float, CSMReceiverBias)
 		
 		// Shadow post-processing parameters (same as engine's ShadowProjectionPixelShader.usf)
 		// ShadowSharpen: Controls shadow edge sharpness (r.Shadow.Sharpen CVar, default 1.0)
@@ -217,14 +213,8 @@ class FNPRDeferredLightPS : public FGlobalShader
 		// Note: LIGHT_SOURCE_SHAPE, USE_SOURCE_TEXTURE, USE_LIGHTING_CHANNELS,
 		//       SHADOW_QUALITY, NPR_SHADOW_TYPE are set by permutation dimensions
 		
-		// CSM cascade blending - costs ~4 extra Gather ops in blend regions
-		// Set to 0 to disable for performance (visible cascade seams)
-		OutEnvironment.SetDefine(TEXT("NPR_CSM_BLEND_CASCADES"), 1);
-		
-		// ReceiverBias modulation: NoL-based TransitionScale adjustment
-		// Engine ignores this (SHADING_PATH_DEFERRED=0 in ShadowProjectionPixelShader)
-		// Set to 1 to enable NPR-specific behavior, 0 to match engine (disabled)
-		OutEnvironment.SetDefine(TEXT("NPR_USE_RECEIVER_BIAS"), 0);
+		// Engine cascade fade regions (NPRLightRenderingUtils.h); the C++ side fills the fade params
+		OutEnvironment.SetDefine(TEXT("NPR_CSM_BLEND_CASCADES"), NPR_CSM_BLEND_CASCADES);
 	}
 
 	static FPermutationDomain RemapPermutation(FPermutationDomain PermutationVector)

@@ -29,6 +29,19 @@
 // Declared before render-time validation paths that look up this collector.
 static const TCHAR* NPRLightPSOCollectorName = TEXT("NPRLightPSOCollector");
 
+// CSM receiver normal offset. The engine's CSM caster slope bias is clamped at
+// r.Shadow.ShadowMaxSlopeScaleDepthBias (and Nanite casters get none), so PCF taps self-shadow
+// surfaces at grazing light angles (stripes per facet on curved meshes). The shader offsets the lookup
+// along the normal by the smallest amount that covers the PCF footprint. See GetCSMNormalOffsetInTexels
+// in NPRShadowUtils.ush and Docs/CSM_Normal_Offset.md.
+static TAutoConsoleVariable<float> CVarNPRShadowNormalOffsetScale(
+	TEXT("r.NPR.Shadow.NormalOffsetScale"),
+	1.0f,
+	TEXT("Scale of the directional CSM receiver normal offset in the NPR light pass.\n")
+	TEXT(" 0: off (engine CSM behaviour)\n")
+	TEXT(" 1: smallest offset that removes PCF self-shadowing (default)"),
+	ECVF_RenderThreadSafe);
+
 //=============================================================================
 // Shadow Quality Helper (same logic as engine's GetShadowQuality)
 //=============================================================================
@@ -260,7 +273,7 @@ void RenderNPRLight(
 				// For directional lights, get all CSM cascades
 				if (!bIsRadial)
 				{
-					NPRLightRenderingUtils::GetAllWholeSceneDirectionalShadows(VisibleLightInfo, CSMCascades);
+					NPRLightRenderingUtils::GetAllWholeSceneDirectionalShadows(View, VisibleLightInfo, CSMCascades);
 					if (CSMCascades.Num() > 0)
 					{
 						ShadowInfo = CSMCascades[0];  // First cascade for shared resources
@@ -274,6 +287,12 @@ void RenderNPRLight(
 			}
 		}
 	}
+
+	// Shadow kind, decided once: it selects both the bound parameters and the shader permutation
+	const bool bHasShadowDepth = ShadowInfo && ShadowInfo->RenderTargets.DepthTarget;
+	const bool bIsPointCubemapShadow = bHasShadowDepth && bIsRadial && ShadowInfo->bOnePassPointLightShadow;
+	const bool bIsSpotShadow = bHasShadowDepth && bIsRadial && !ShadowInfo->bOnePassPointLightShadow;
+	const bool bIsCSMShadow = bHasShadowDepth && !bIsRadial;
 
 	// Allocate pass parameters (same as engine)
 	FNPRRenderLightParameters* PassParameters = GraphBuilder.AllocParameters<FNPRRenderLightParameters>();
@@ -289,8 +308,6 @@ void RenderNPRLight(
 	// Spot lights use 2D shadow maps bound via CSM infrastructure below
 	{
 		const FRDGSystemTextures& SystemTextures = FRDGSystemTextures::Get(GraphBuilder);
-		const bool bIsPointCubemapShadow = ShadowInfo && bIsRadial && ShadowInfo->bOnePassPointLightShadow;
-		
 		FRDGTexture* ShadowDepthTextureValue = bIsPointCubemapShadow
 			? GraphBuilder.RegisterExternalTexture(ShadowInfo->RenderTargets.DepthTarget)
 			: SystemTextures.BlackDepthCube;
@@ -319,119 +336,105 @@ void RenderNPRLight(
 		}
 	}
 	
-	// 2D Shadow (CSM / Spot) — uses ScreenToShadowMatrix approach
-	// Spot lights reuse CSM infrastructure with NumCSMCascades=1
+	// 2D shadow: directional CSM, or a spot light's single shadow map as cascade 0
 	{
 		const FRDGSystemTextures& SystemTextures = FRDGSystemTextures::Get(GraphBuilder);
-		const bool bIsSpotShadow = bIsRadial && ShadowInfo && !ShadowInfo->bOnePassPointLightShadow
-			&& ShadowInfo->RenderTargets.DepthTarget;
-		const bool bIsCSMShadow = !bIsRadial && CSMCascades.Num() > 0
-			&& CSMCascades[0]->RenderTargets.DepthTarget;
-		
-		// Initialize cascade data to defaults
+		PassParameters->PS.ShadowDepthTextureSampler = TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+
+		// Defaults: no cascade. Unused cascades end at FLT_MAX so cascade selection never reaches them.
 		PassParameters->PS.NumCSMCascades = 0;
-		PassParameters->PS.CSMScreenToShadowMatrix0 = FMatrix44f::Identity;
-		PassParameters->PS.CSMScreenToShadowMatrix1 = FMatrix44f::Identity;
-		PassParameters->PS.CSMScreenToShadowMatrix2 = FMatrix44f::Identity;
-		PassParameters->PS.CSMScreenToShadowMatrix3 = FMatrix44f::Identity;
-		PassParameters->PS.CSMSoftTransitionScale = FVector4f(512.0f, 512.0f, 512.0f, 512.0f);
 		PassParameters->PS.CSMCascadeEndDepth = FVector4f(FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX);
-#if NPR_USE_RECEIVER_BIAS
-		PassParameters->PS.CSMReceiverBias = 0.0f;
-#endif
-#if NPR_CSM_BLEND_CASCADES
-		PassParameters->PS.CSMFadeRegionFraction = 0.0f;
-#endif
-		
-		if (bIsCSMShadow)
+		FMemory::Memzero(PassParameters->PS.CSMTranslatedWorldToShadow);
+		FMemory::Memzero(PassParameters->PS.CSMCascadeParams);
+		PassParameters->PS.CSMNormalOffsetAxisU = FVector4f(1.0f, 0.0f, 0.0f, 0.0f);
+		PassParameters->PS.CSMNormalOffsetAxisV = FVector4f(0.0f, 1.0f, 0.0f, 0.0f);
+		PassParameters->PS.CSMNormalOffsetMaxSlope = 0.0f;
+		PassParameters->PS.CSMReceiverBias = 1.0f;
+
+		if (bIsCSMShadow || bIsSpotShadow)
 		{
-			// ── Directional light: multi-cascade CSM ──
-			FRDGTexture* DirectionalShadowDepthTexture = GraphBuilder.RegisterExternalTexture(CSMCascades[0]->RenderTargets.DepthTarget);
-			PassParameters->PS.ShadowDepthTexture = DirectionalShadowDepthTexture;
-			PassParameters->PS.ShadowDepthTextureSampler = TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
-			
-			// Shadow buffer size (shared across cascades — same atlas)
-			const FIntPoint ShadowBufferResolution = CSMCascades[0]->GetShadowBufferResolution();
+			// All cascades of a light share one atlas
+			const TArrayView<const FProjectedShadowInfo* const> Shadows = bIsCSMShadow
+				? TArrayView<const FProjectedShadowInfo* const>(CSMCascades)
+				: TArrayView<const FProjectedShadowInfo* const>(&ShadowInfo, 1);
+			PassParameters->PS.ShadowDepthTexture = GraphBuilder.RegisterExternalTexture(Shadows[0]->RenderTargets.DepthTarget);
+			const FIntPoint ShadowBufferResolution = Shadows[0]->GetShadowBufferResolution();
 			PassParameters->PS.ShadowBufferSize = FVector4f(
 				(float)ShadowBufferResolution.X,
 				(float)ShadowBufferResolution.Y,
 				1.0f / (float)ShadowBufferResolution.X,
 				1.0f / (float)ShadowBufferResolution.Y);
-			
-			// Fill per-cascade data. Clamp to 4 — GPU params hold 4 cascades (matrices 0..3,
-			// CSMSoftTransitionScale/CSMCascadeEndDepth are float4); >4 would write out of bounds.
-			const int32 NumCascades = FMath::Min(CSMCascades.Num(), 4);
-			PassParameters->PS.NumCSMCascades = NumCascades;
-			for (int32 CascadeIdx = 0; CascadeIdx < NumCascades; CascadeIdx++)
+			PassParameters->PS.NumCSMCascades = Shadows.Num();
+
+			for (int32 CascadeIdx = 0; CascadeIdx < Shadows.Num(); CascadeIdx++)
 			{
-				const FProjectedShadowInfo* Cascade = CSMCascades[CascadeIdx];
-				
-				const FMatrix ScreenToShadow = NPRLightRenderingUtils::GetScreenToShadowMatrix(Cascade, View);
-				const FMatrix44f ScreenToShadow44f(ScreenToShadow);
-				switch (CascadeIdx)
-				{
-					case 0: PassParameters->PS.CSMScreenToShadowMatrix0 = ScreenToShadow44f; break;
-					case 1: PassParameters->PS.CSMScreenToShadowMatrix1 = ScreenToShadow44f; break;
-					case 2: PassParameters->PS.CSMScreenToShadowMatrix2 = ScreenToShadow44f; break;
-					case 3: PassParameters->PS.CSMScreenToShadowMatrix3 = ScreenToShadow44f; break;
-				}
-				
-				const float TransitionSize = NPRLightRenderingUtils::ComputeTransitionSize(Cascade);
-				PassParameters->PS.CSMSoftTransitionScale[CascadeIdx] = (TransitionSize > KINDA_SMALL_NUMBER) ? (1.0f / TransitionSize) : 1.0f;
-				PassParameters->PS.CSMCascadeEndDepth[CascadeIdx] = Cascade->CascadeSettings.SplitFar;
+				const FProjectedShadowInfo* Shadow = Shadows[CascadeIdx];
+				PassParameters->PS.CSMTranslatedWorldToShadow[CascadeIdx] = FMatrix44f(
+					NPRLightRenderingUtils::GetTranslatedWorldToShadowMatrix(Shadow, View));
+				// ComputeTransitionSize keeps the size above 0, so this stays finite (engine SoftTransitionScale)
+				PassParameters->PS.CSMCascadeParams[CascadeIdx].X = 1.0f / NPRLightRenderingUtils::ComputeTransitionSize(Shadow);
 			}
-#if NPR_USE_RECEIVER_BIAS
-			// CSMReceiverBias: Single float from r.Shadow.CSMReceiverBias CVar (same for all cascades)
-			PassParameters->PS.CSMReceiverBias = NPRLightRenderingUtils::GetShaderReceiverDepthBias(CSMCascades[0]);
-#endif
-#if NPR_CSM_BLEND_CASCADES
-			// CSMFadeRegionFraction: Derive from first cascade's settings
-			// Same as engine's CascadeTransitionFraction: FadeLength / CascadeLength
-			const FProjectedShadowInfo* FirstCascade = CSMCascades[0];
-			const float CascadeLength = FirstCascade->CascadeSettings.SplitFar - FirstCascade->CascadeSettings.SplitNear;
-			if (CascadeLength > KINDA_SMALL_NUMBER && FirstCascade->CascadeSettings.FadePlaneLength > 0)
-			{
-				PassParameters->PS.CSMFadeRegionFraction = FirstCascade->CascadeSettings.FadePlaneLength / CascadeLength;
-			}
-#endif
-		}
-		else if (bIsSpotShadow)
-		{
-			// ── Spot light: single 2D shadow map, reuses CSM infrastructure with 1 cascade ──
-			FRDGTexture* SpotShadowDepthTexture = GraphBuilder.RegisterExternalTexture(ShadowInfo->RenderTargets.DepthTarget);
-			PassParameters->PS.ShadowDepthTexture = SpotShadowDepthTexture;
-			PassParameters->PS.ShadowDepthTextureSampler = TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
-			
-			// Shadow buffer size (spot light shadow atlas)
-			const FIntPoint ShadowBufferResolution = ShadowInfo->GetShadowBufferResolution();
-			PassParameters->PS.ShadowBufferSize = FVector4f(
-				(float)ShadowBufferResolution.X,
-				(float)ShadowBufferResolution.Y,
-				1.0f / (float)ShadowBufferResolution.X,
-				1.0f / (float)ShadowBufferResolution.Y);
-			
-			// Treat as 1-cascade CSM — cascade selection always picks index 0
-			PassParameters->PS.NumCSMCascades = 1;
-			
-			// ScreenToShadowMatrix (same function works for spot perspective projection)
-			PassParameters->PS.CSMScreenToShadowMatrix0 = FMatrix44f(
-				NPRLightRenderingUtils::GetScreenToShadowMatrix(ShadowInfo, View));
-			
-			// SoftTransitionScale (uses r.Shadow.SpotLightTransitionScale CVar via existing helper)
-			const float TransitionSize = NPRLightRenderingUtils::ComputeTransitionSize(ShadowInfo);
-			PassParameters->PS.CSMSoftTransitionScale[0] = (TransitionSize > KINDA_SMALL_NUMBER) ? (1.0f / TransitionSize) : 1.0f;
-#if NPR_USE_RECEIVER_BIAS
-			// ReceiverBias (uses r.Shadow.SpotLightReceiverBias CVar via existing helper)
-			PassParameters->PS.CSMReceiverBias = NPRLightRenderingUtils::GetShaderReceiverDepthBias(ShadowInfo);
-#endif
-			// CSMCascadeEndDepth already initialized to FLT_MAX — no cascade depth selection needed
+			// Same value for all cascades (per light type CVar)
+			PassParameters->PS.CSMReceiverBias = NPRLightRenderingUtils::GetShaderReceiverDepthBias(Shadows[0]);
 		}
 		else
 		{
-			// No 2D shadow available
 			PassParameters->PS.ShadowDepthTexture = SystemTextures.Black;
-			PassParameters->PS.ShadowDepthTextureSampler = TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 			PassParameters->PS.ShadowBufferSize = FVector4f(1, 1, 1, 1);
+		}
+
+		if (bIsCSMShadow)
+		{
+			const int32 NumCascades = CSMCascades.Num();
+			const float NormalOffsetScale = FMath::Max(CVarNPRShadowNormalOffsetScale.GetValueOnRenderThread(), 0.0f);
+			// Engine caster bias in texels. UpdateShaderDepthBias makes depth bias / texel the same for
+			// every cascade with the default CascadeBiasDistribution = 1, and slope bias = depth bias x a
+			// per-light factor, so two scalars replace per-cascade values. The smallest ratio is kept:
+			// other distributions get a slightly larger offset in some cascades, never self-shadowing.
+			float DepthBiasInTexels = FLT_MAX;
+			float SlopeBiasInTexels = FLT_MAX;
+			for (int32 CascadeIdx = 0; CascadeIdx < NumCascades; CascadeIdx++)
+			{
+				const FProjectedShadowInfo* Cascade = CSMCascades[CascadeIdx];
+				PassParameters->PS.CSMCascadeEndDepth[CascadeIdx] = Cascade->CascadeSettings.SplitFar;
+
+				// Texel: the cascade projects a sphere of radius ShadowBounds.W onto ResolutionX texels
+				// (Initializer.Scales = 1/W), so one texel is 2W/Res world units. Caster bias: the shadow
+				// depth pass works in depth normalized by (MaxSubjectZ - MinSubjectZ) (see UpdateShaderDepthBias).
+				const float TexelSize = FMath::Max(
+					2.0f * (float)Cascade->ShadowBounds.W / (float)FMath::Max(Cascade->ResolutionX, 1u), UE_KINDA_SMALL_NUMBER);
+				const float DepthRangeInTexels = (Cascade->MaxSubjectZ - Cascade->MinSubjectZ) / TexelSize;
+				PassParameters->PS.CSMCascadeParams[CascadeIdx].Y = NormalOffsetScale * TexelSize;
+				DepthBiasInTexels = FMath::Min(DepthBiasInTexels, Cascade->GetShaderDepthBias() * DepthRangeInTexels);
+				SlopeBiasInTexels = FMath::Min(SlopeBiasInTexels, Cascade->GetShaderSlopeDepthBias() * DepthRangeInTexels);
+
+#if NPR_CSM_BLEND_CASCADES
+				// The engine's fade plane: the cascade fades into the next one over [FadePlaneOffset, SplitFar];
+				// the last cascade fades out to unshadowed unless static shadowing takes over (length 0)
+				const FShadowCascadeSettings& CascadeSettings = Cascade->CascadeSettings;
+				if (CascadeSettings.FadePlaneLength > 0)
+				{
+					PassParameters->PS.CSMCascadeParams[CascadeIdx].Z = CascadeSettings.FadePlaneOffset;
+					PassParameters->PS.CSMCascadeParams[CascadeIdx].W = 1.0f / CascadeSettings.FadePlaneLength;
+				}
+#endif
+			}
+
+			// Shadow-map axes, shared by all cascades (same light rotation). TranslatedWorldToView is
+			// WorldToLight * FaceMatrix, so columns 0 and 1 are the shadow-map u and v axes.
+			const FMatrix& ShadowTranslatedWorldToView = CSMCascades[0]->TranslatedWorldToView;
+			// Nanite casters are written without the slope bias. The G-buffer does not say which pixels are
+			// Nanite, so while Nanite draws the shadow maps no surface counts on it (non-Nanite surfaces
+			// get up to their slope bias of extra offset).
+			if (NPRLightRenderingUtils::AreNaniteShadowCastersDrawn(View))
+			{
+				SlopeBiasInTexels = 0.0f;
+			}
+			PassParameters->PS.CSMNormalOffsetAxisU = FVector4f(
+				FVector3f(ShadowTranslatedWorldToView.GetColumn(0).GetSafeNormal()), DepthBiasInTexels);
+			PassParameters->PS.CSMNormalOffsetAxisV = FVector4f(
+				FVector3f(ShadowTranslatedWorldToView.GetColumn(1).GetSafeNormal()), SlopeBiasInTexels);
+			PassParameters->PS.CSMNormalOffsetMaxSlope = CSMCascades[0]->GetShaderMaxSlopeDepthBias();
 		}
 	}
 	
@@ -534,11 +537,11 @@ void RenderNPRLight(
 	}
 	
 	// Shadow type permutation (replaces runtime bUsePointLightShadow / NumCSMCascades check)
-	if (ShadowInfo && bIsRadial && ShadowInfo->bOnePassPointLightShadow)
+	if (bIsPointCubemapShadow)
 	{
 		PermutationVector.Set<FNPRDeferredLightPS::FShadowTypeDim>(ENPRShadowType::PointCubemap);
 	}
-	else if ((ShadowInfo && bIsRadial) || (!bIsRadial && CSMCascades.Num() > 0))
+	else if (bIsSpotShadow || bIsCSMShadow)
 	{
 		PermutationVector.Set<FNPRDeferredLightPS::FShadowTypeDim>(ENPRShadowType::Shadow2D);
 	}
