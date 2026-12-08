@@ -115,6 +115,15 @@ Direct NPR lighting does not use the Light Grid. Visible lights are collected fr
 | Shadow mask | `ShadowMask`, accumulated with max blending across light passes |
 | Reflection-capture culling grid | `ForwardLightStruct` in the sky/reflection pass |
 
+## Requirements
+
+Substrate must be off (Project Settings > Rendering, restart required). The engine converts Preintegrated Skin to a Substrate slab, which keeps no NPR data, so under Substrate the plugin stays off and says so at editor startup.
+
+While NPR is on, the plugin overrides these itself; `r.NPR.Off` restores them:
+
+- Off: deferred lighting, MegaLights, Subsurface Scattering (show flags); Lumen GI, SSAO (view post-process settings); Virtual Shadow Maps (`r.Shadow.Virtual.Enable=0`)
+- On: `r.shadow.ShadowMapsRenderEarly=1`, `r.Visibility.LocalLightPrimitiveInteraction=1`
+
 ## Installation
 
 1. Copy the `NPRRenderer` folder to the project's `Plugins` directory.

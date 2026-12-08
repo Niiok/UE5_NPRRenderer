@@ -5,6 +5,8 @@
 #include "ShaderCore.h"
 #include "Misc/CoreDelegates.h"
 #include "HAL/IConsoleManager.h"
+#include "RenderUtils.h"  // Substrate::IsSubstrateEnabled
+#include "Misc/MessageDialog.h"
 
 #if WITH_EDITOR
 #include "NPRMaterialFunctionFactory.h"
@@ -39,6 +41,21 @@ void FNPRRendererModule::OnPostEngineInit()
 	{
 		SceneViewExtension = FSceneViewExtensions::NewExtension<FNPRSceneViewExtension>();
 		UE_LOG(LogNPRRenderer, Log, TEXT("SceneViewExtension registered"));
+	}
+
+	// r.Substrate is read-only and set by the project settings, which apply after this module starts
+	if (Substrate::IsSubstrateEnabled())
+	{
+		SetNPREnabled(false);
+#if WITH_EDITOR
+		if (GIsEditor && !IsRunningCommandlet())
+		{
+			FMessageDialog::Open(EAppMsgType::Ok, LOCTEXT("SubstrateEnabled",
+				"NPR Renderer is off: Substrate is enabled.\n\n"
+				"NPR needs the legacy GBuffer. Turn off Substrate (Project Settings > Rendering) and restart the editor."),
+				LOCTEXT("SubstrateEnabledTitle", "NPR Renderer"));
+		}
+#endif
 	}
 
 #if WITH_EDITOR
@@ -135,7 +152,7 @@ void FNPRRendererModule::SetupNPRConsoleVariables()
 		FConsoleCommandDelegate::CreateLambda([this]()
 		{
 			SetNPREnabled(true);
-			UE_LOG(LogNPRRenderer, Log, TEXT("NPR Enabled"));
+			UE_LOG(LogNPRRenderer, Log, TEXT("NPR %s"), bNPREnabled ? TEXT("Enabled") : TEXT("Disabled"));
 		}), ECVF_Default));
 
 	NPRConsoleCommands.Add(IConsoleManager::Get().RegisterConsoleCommand(
@@ -149,6 +166,13 @@ void FNPRRendererModule::SetupNPRConsoleVariables()
 
 void FNPRRendererModule::SetNPREnabled(bool bEnabled)
 {
+	// Substrate converts Preintegrated Skin to a slab, which keeps no NPR shadow color or parameters
+	if (bEnabled && Substrate::IsSubstrateEnabled())
+	{
+		UE_LOG(LogNPRRenderer, Error, TEXT("NPR stays off: Substrate is enabled (r.Substrate)"));
+		bEnabled = false;
+	}
+
 	bNPREnabled = bEnabled;
 	ApplyNPRConsoleVariables(bEnabled);  // apply overrides on, or revert them off
 	if (SceneViewExtension.IsValid())
